@@ -248,8 +248,9 @@ class WindowsRig(Rig):
         self.keeper.kill()
         self.keeper.wait()
         for _, d in list(self.entries()):
-            for pid in [d["pid"], (d.get("shell") or [0])[0]]:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+            for pid in [d["pid"], (d.get("shell") or [None])[0]]:
+                if pid:
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
         self.net.close()
         time.sleep(0.5)
         shutil.rmtree(self.home, ignore_errors=True)

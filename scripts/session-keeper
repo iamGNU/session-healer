@@ -67,8 +67,12 @@ MIN_FREE_MB, MAX_PSI = 1500, 20   # do not reopen into a machine that is still s
 KEEP_FLAGS = {"--dangerously-skip-permissions": 0, "--chrome": 0, "--no-chrome": 0, "--model": 1,
               "--effort": 1, "--permission-mode": 1, "--allow-dangerously-skip-permissions": 0}
 SHELLS = {"bash", "zsh", "fish", "sh"}
+<<<<<<< HEAD
 SEP = "\x1f"
 QUIET = {"creationflags": 0x08000000} if WIN else {}      # no console window for helpers
+=======
+SEP = ":"     # tmux allows no ":" in session names, and older versions rewrite control characters
+>>>>>>> main
 
 
 def sh(cmd, **kw):
@@ -629,7 +633,7 @@ def panes():
     fmt = SEP.join(("#{pane_id}", "#{session_name}", "#{window_index}", "#{pane_index}", "#{pane_current_command}", "#{pane_current_path}"))
     out = {}
     for ln in (tmux("list-panes", "-a", "-F", fmt) or "").splitlines():
-        f = ln.split(SEP)
+        f = ln.split(SEP, 5)
         if len(f) == 6:
             out[f[0]] = dict(id=f[0], where=f[1:4], cmd=f[4], path=f[5])
     return out

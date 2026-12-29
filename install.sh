@@ -155,7 +155,7 @@ do_ systemctl --user daemon-reload
 do_ systemctl --user enable session-keeper.service tmux-server.service
 do_ systemctl --user restart session-keeper.service
 [[ ! $cleanup ]] || do_ systemctl --user enable --now pc-cleanup.timer
-do_ loginctl enable-linger || say "  ! Could not turn on linger: the keeper will stop when you log out."
+[[ $(loginctl show-user "$USER" -p Linger 2>/dev/null) == Linger=yes ]] || do_ loginctl enable-linger || say "  ! Could not turn on linger: the keeper will stop when you log out."
 oomd_refresh
 edit_settings add # when everything it points to exists
 do_ "$bin/session-keeper" seed
