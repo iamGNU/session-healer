@@ -2,13 +2,20 @@
 """Tests the keeper with a stand-in for Claude, on its own tmux server and in its own home folder.
 
 Your real sessions, settings and tmux are not touched, and nothing is sent to Anthropic.
-Needs tmux, python3 and systemd-run. Takes about half a minute; the cases run side by side.
+Works on Linux, macOS (both need tmux) and Windows, where it opens a few console windows.
+The cases run side by side. To run some of them, give a part of their name.
+With --real there is one more case, with the real Claude Code and a fake API (tests/fake_api.py).
 """
-import json, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+import fake_api
+
+WIN, MAC = os.name == "nt", sys.platform == "darwin"
+PY = [sys.executable, "-I", "-X", "utf8"]
 KEEPER, CONTAIN = ROOT / "scripts/session-keeper", ROOT / "scripts/claude-contain"
 
 # Behaves like Claude as far as the keeper can see: process name, hooks, transcript, status file, prompt.
@@ -16,20 +23,25 @@ FAKE = r'''
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 args, home = sys.argv[1:], Path.home()
+PY = os.environ["FAKE_PY"]      # its own sys.executable is wrong, as it runs under the name claude
 sid = args[args.index("--resume") + 1] if "--resume" in args else os.environ["FAKE_SID"]
 rest = args[args.index("--resume") + 2:] if "--resume" in args else []
 prompt = rest[0] if rest and not rest[0].startswith("--") else ""
 tr = home / f".claude/projects/p/{sid}.jsonl"
 tr.parent.mkdir(parents=True, exist_ok=True)
 def hook(ev, **kw):
-    subprocess.run([os.environ["FAKE_KEEPER"], "hook"], text=True,
-                   input=json.dumps(dict(hook_event_name=ev, session_id=sid, transcript_path=str(tr), **kw)))
+    subprocess.run([PY, "-I", "-X", "utf8", os.environ["FAKE_KEEPER"], "hook"], text=True,
+                   input=json.dumps(dict(hook_event_name=ev, session_id=sid, transcript_path=str(tr), cwd=os.getcwd(), **kw)))
 def log(d):
     with open(tr, "a") as f: f.write(json.dumps(d) + "\n")
 def status(s):
     p = home / f".claude/sessions/{os.getpid()}.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(dict(pid=os.getpid(), sessionId=sid, status=s, statusUpdatedAt=int(time.time() * 1000))))
+HOG = "import subprocess, sys; subprocess.call([sys.executable, '-c', 'import os, time; x = os.urandom(1 << 20) * %d; time.sleep(60)'])"
+def job(mb):
+    p = subprocess.Popen([PY, "-c", HOG % mb])
+    got("job", p.pid)
 def got(kind, text):
     with open(home / "got.log", "a") as f: f.write(json.dumps([sid, kind, text]) + "\n")
 def turn(text):
@@ -48,6 +60,7 @@ while True:
     if not ln: break
     ln = ln.strip()
     if ln == "/exit": hook("SessionEnd", reason="prompt_input_exit"); break
+    if ln.startswith("job "): job(int(ln[4:])); continue
     if ln: got("typed", ln); turn(ln)
 '''
 
@@ -62,21 +75,36 @@ class Rig:
         self.net.bind(("127.0.0.1", 0))
         if online:
             self.net.listen(50)
-        (self.home / "fake.py").write_text(FAKE)
+        (self.home / "fake.py").write_text(FAKE, encoding="utf-8")
         (self.home / "work").mkdir()
         (self.home / ".bashrc").write_text("PS1='$ '\n")
-        claude = self.home / "claude"
-        claude.write_text(f'#!/bin/bash\nexec -a claude /usr/bin/python3 -I {self.home}/fake.py "$@"\n')
-        claude.chmod(0o755)
-        keep = {k: os.environ[k] for k in ("PATH", "LANG", "XDG_RUNTIME_DIR", "USER") if k in os.environ}
-        self.env = dict(keep, HOME=str(self.home), SHELL="/bin/bash", TERM="xterm-256color", LANG="C.UTF-8",
-                        FAKE_KEEPER=str(KEEPER), SESSION_KEEPER_TMUX=f"-L {self.sock} -f /dev/null",
-                        SESSION_KEEPER_STATE=str(self.home / "state"), SESSION_KEEPER_CLAUDE=str(claude),
+        claude = self.stand_in()
+        self.env = dict(self.base_env(), **{"SESSION_KEEPER_CLAUDE": str(claude), "SESSION_KEEPER_TERMINAL": "window", **env},
+                        FAKE_PY=sys.executable, FAKE_KEEPER=str(KEEPER), SESSION_KEEPER_TMUX=f"-L {self.sock} -f /dev/null",
+                        SESSION_KEEPER_STATE=str(self.home / "state"),
                         SESSION_KEEPER_API=f"127.0.0.1:{self.net.getsockname()[1]}", SESSION_KEEPER_TICK="0.4",
-                        SESSION_KEEPER_GRACE="1.5", SESSION_KEEPER_SETTLE="2",
-                        DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent", **env)
+                        SESSION_KEEPER_GRACE="1.5", SESSION_KEEPER_SETTLE="2")
+        self.api = fake_api.start(self.home, [self.home / "work"]) if "SESSION_KEEPER_CLAUDE" in env else None
         self.server()
-        self.keeper = subprocess.Popen([str(KEEPER), "run"], env=self.env, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
+        self.start_keeper()
+
+    def start_keeper(self):
+        self.keeper = subprocess.Popen(PY + [str(KEEPER), "run"], env=self.env, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
+
+    def stand_in(self):
+        claude, start = self.home / "claude", f"exec -a claude {' '.join(PY)} {self.home}/fake.py"
+        if MAC:              # Python does not keep the name there, so look like the Claude that npm used to install
+            (self.home / "claude-code").mkdir()
+            shutil.copy(self.home / "fake.py", self.home / "claude-code/cli.py")
+            start = f"exec {sys.executable} -I {self.home}/claude-code/cli.py"
+        claude.write_text(f'#!/bin/bash\n{start} "$@"\n')
+        claude.chmod(0o755)
+        return claude
+
+    def base_env(self):
+        keep = {k: os.environ[k] for k in ("PATH", "XDG_RUNTIME_DIR", "USER") if k in os.environ}
+        return dict(keep, HOME=str(self.home), SHELL="/bin/bash", TERM="xterm-256color", LANG="en_US.UTF-8" if MAC else "C.UTF-8",
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent")
 
     def tmux(self, *a):
         r = subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", *a], env=self.env, capture_output=True, text=True)
@@ -94,7 +122,8 @@ class Rig:
         return pane
 
     def type(self, pane, text, enter=True):
-        self.tmux("send-keys", "-t", pane, "-l", text)
+        if text:
+            self.tmux("send-keys", "-t", pane, "-l", text)
         if enter:
             self.tmux("send-keys", "-t", pane, "Enter")
 
@@ -106,25 +135,49 @@ class Rig:
 
     def got(self, kind=None):
         try:
-            rows = [json.loads(x) for x in (self.home / "got.log").read_text().splitlines()]
+            rows = [json.loads(x) for x in (self.home / "got.log").read_text(encoding="utf-8").splitlines()]
         except OSError:
             rows = []
         return [r[2] for r in rows if kind in (None, r[1])]
 
-    def pid(self, sid="s1"):
+    def entries(self):
         for p in (self.home / "state").glob("*-*.json"):
             try:
-                d = json.loads(p.read_text())
+                yield p, json.loads(p.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if d["sid"] == sid and os.path.exists(f"/proc/{d['pid']}"):
-                return d["pid"]
-        return None
 
-    def kill(self):
-        old = self.pid()
-        os.kill(old, signal.SIGKILL)
-        return old
+    def pid(self, sid="s1"):
+        return next((d["pid"] for _, d in self.entries() if d["sid"] == sid and running(d["pid"])), None)
+
+    def kill(self, sid="s1"):
+        os.kill(self.pid(sid), signal.SIGTERM if WIN else signal.SIGKILL)       # on Windows this ends it at once
+
+    def close_pane(self, pane):
+        self.tmux("kill-pane", "-t", pane)
+
+    def open_real(self, sid):
+        pane = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "base:", "-c", str(self.home / "work"))
+        time.sleep(0.5)
+        self.type(pane, f"claude --session-id {sid}")
+        self.reopened(sid)
+        return pane
+
+    def reopened(self, sid):
+        self.wait(lambda: self.pid(sid), "real Claude is running", 45 if os.environ.get("CI") else 15)
+        time.sleep(4)                                # until its prompt is ready
+
+    def place(self, sid):
+        """Where to type for a session."""
+        return next(d["pane"] for _, d in self.entries() if d["sid"] == sid and d["pid"] == self.pid(sid))
+
+    def said(self):
+        return self.log.read_text(encoding="utf-8", errors="replace")
+
+    def screens(self):
+        """For the message when a case fails."""
+        panes = self.tmux("list-panes", "-a", "-F", "#{pane_id}").split()
+        return "\n".join(f"--- screen of {p}\n" + self.tmux("capture-pane", "-p", "-t", p) for p in panes)
 
     def wait(self, cond, what, secs=20):
         end = time.time() + secs
@@ -132,12 +185,12 @@ class Rig:
             if cond():
                 return
             time.sleep(0.2)
-        raise AssertionError(f"timed out: {what}\nkeeper said:\n{self.log.read_text()}\nscreen got: {self.got()}")
+        raise AssertionError(f"timed out: {what}\nkeeper said:\n{self.said()}\nstand-in got: {self.got()}\n{self.screens()}")
 
     def stays(self, cond, what, secs=6):
         end = time.time() + secs
         while time.time() < end:
-            assert cond(), f"{what}\nkeeper said:\n{self.log.read_text()}\nscreen got: {self.got()}"
+            assert cond(), f"{what}\nkeeper said:\n{self.said()}\nstand-in got: {self.got()}\n{self.screens()}"
             time.sleep(0.2)
 
     def close(self):
@@ -146,6 +199,85 @@ class Rig:
         self.tmux("kill-server")
         self.net.close()
         shutil.rmtree(self.home, ignore_errors=True)
+
+
+class WindowsRig(Rig):
+    """The same with console windows in place of tmux."""
+
+    def stand_in(self):
+        # as npm installs Claude: a .cmd file that starts the real program
+        (self.home / "start.py").write_text("import subprocess, sys\nsys.exit(subprocess.Popen(['claude', '-I', '-X', 'utf8', "
+                                            f"{str(self.home / 'fake.py')!r}] + sys.argv[1:], executable=sys.executable).wait())\n")
+        claude = self.home / "claude.cmd"
+        claude.write_text(f'@"{sys.executable}" -I -X utf8 "{self.home}\\start.py" %*\n')
+        return claude
+
+    def base_env(self):
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CLAUDE", "SESSION_KEEPER"))}
+        return dict(env, USERPROFILE=str(self.home), HOME=str(self.home))
+
+    def server(self):
+        pass
+
+    def open(self, sid="s1"):
+        # the first cmd ends at once, so the second one stands alone like a shell in its own window
+        subprocess.run(f'cmd /c start "{sid}" cmd /k ""{self.home}\\claude.cmd" --model test"', env=dict(self.env, FAKE_SID=sid), cwd=self.home / "work")
+        self.wait(lambda: self.pid(sid), "stand-in started")
+        time.sleep(1)
+        return next(d for _, d in self.entries() if d["sid"] == sid)
+
+    def open_real(self, sid):
+        subprocess.run(f'cmd /c start "real" cmd /k claude --session-id {sid}', env=self.env, cwd=self.home / "work")
+        self.reopened(sid)
+        return self.place(sid)
+
+    def place(self, sid):
+        return dict(sid=sid)
+
+    def type(self, pane, text, enter=True):
+        r = subprocess.run(PY + [str(KEEPER), "console", str(self.pid(pane["sid"])), text, "always"] + ([] if enter else ["noenter"]), env=self.env)
+        assert r.returncode == 0, f"could not type into the window: {r.returncode}"
+
+    def close_pane(self, pane):
+        assert pane["shell"], pane
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pane["shell"][0])], capture_output=True)
+
+    def said(self):
+        try:
+            return (self.home / "state/keeper.log").read_text(encoding="utf-8")
+        except OSError:
+            return super().said()
+
+    def screens(self):
+        out = ""
+        for _, d in self.entries():
+            r = subprocess.run(PY + [str(KEEPER), "screen", str(d["pid"])], env=self.env, capture_output=True, text=True, encoding="utf-8")
+            out += f"--- screen of {d['pid']}\n{r.stdout}\n"
+        return out
+
+    def close(self):
+        self.keeper.kill()
+        self.keeper.wait()
+        for _, d in list(self.entries()):
+            for pid in [d["pid"], (d.get("shell") or [None])[0]]:
+                if pid:
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        self.net.close()
+        time.sleep(0.5)
+        shutil.rmtree(self.home, ignore_errors=True)
+
+
+def running(pid):
+    if WIN:
+        return f'"{pid}"' in subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True).stdout
+    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(out) and not out.startswith("Z")
+
+
+def total_ram():
+    if WIN:
+        return int(subprocess.run(["powershell", "-NoProfile", "-c", "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"], capture_output=True, text=True).stdout)
+    return int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) if MAC else 0
 
 
 def case_killed_while_idle_reopens_and_waits(r):
@@ -168,8 +300,23 @@ def case_killed_while_working_reopens_and_continues(r):
     r.kill()
     r.wait(lambda: len(r.got("start")) == 2, "reopened")
     assert r.got("start")[1].startswith("[Automatic message from session-keeper"), r.got()
-    pid = r.pid() or time.sleep(1) or r.pid()
-    assert "--model\0test" in Path(f"/proc/{pid}/cmdline").read_text(), "start options were lost"
+    r.wait(r.pid, "registered again")
+    flags = next(d["flags"] for _, d in r.entries() if d["pid"] == r.pid())
+    assert flags == ["--model", "test"], f"start options were lost: {flags}"
+
+
+def case_restart_of_the_computer_reopens_but_waits(r):
+    p = r.open()
+    r.send(p, "work")
+    r.keeper.kill()                                  # as in a restart: everything is gone ...
+    r.keeper.wait()
+    r.kill()
+    time.sleep(0.5)
+    for f, d in list(r.entries()):                   # ... and what is left on disk is from an earlier start
+        f.write_text(json.dumps(dict(d, boot="earlier", server="earlier")), encoding="utf-8")
+    r.start_keeper()
+    r.wait(lambda: len(r.got("start")) == 2, "reopened")
+    assert r.got("start")[1] == "", "must not be told to continue after a restart"
 
 
 def case_exit_stays_closed(r):
@@ -182,7 +329,7 @@ def case_exit_stays_closed(r):
 def case_closed_pane_stays_closed(r):
     p = r.open()
     r.send(p, "hello")
-    r.tmux("kill-pane", "-t", p)
+    r.close_pane(p)
     r.stays(lambda: len(r.got("start")) == 1, "a session whose pane was closed was reopened")
 
 
@@ -210,7 +357,7 @@ def case_unsent_text_is_left_alone(r):
     r.type(p, "my draft", enter=False)
     r.wait(lambda: r.got("typed"), "stand-in read it")
     r.stays(lambda: r.got("typed") == ["neterr"], "typed over the user's draft")
-    assert "left alone" in r.log.read_text(), r.log.read_text()
+    assert "left alone" in r.said(), r.said()
 
 
 def case_continue_can_be_turned_off(r):
@@ -219,6 +366,78 @@ def case_continue_can_be_turned_off(r):
     r.kill()
     r.wait(lambda: len(r.got("start")) == 2, "reopened")
     assert r.got("start")[1] == "", r.got()
+
+
+def case_guard_stops_only_the_biggest_job(r):
+    p = r.open()
+    r.type(p, "job 20")
+    r.wait(lambda: len(r.got("job")) == 1, "small job started")
+    r.type(p, "job 900")
+    r.wait(lambda: len(r.got("job")) == 2, "big job started")
+    small, big = r.got("job")
+    r.wait(lambda: not running(big), "big job was stopped")
+    time.sleep(3)
+    assert running(small), "the small job was stopped too"
+    assert r.pid() and len(r.got("start")) == 1, "the session was stopped too"
+    assert "stopped a job that took" in r.said()
+
+
+def real(r):
+    """What the real cases share: installed hooks, and ways to ask and to look at what the API was asked."""
+    subprocess.run(PY + [str(KEEPER), "settings", "add"], env=r.env, check=True, capture_output=True)
+    if not WIN:                                      # the hooks of an installed keeper point here
+        (r.home / ".local/bin").mkdir(parents=True)
+        for f in KEEPER, CONTAIN:
+            (r.home / ".local/bin" / f.name).symlink_to(f)
+
+    def say(pane, text):
+        r.type(pane, text, enter=False)
+        time.sleep(1)
+        r.type(pane, "" if not WIN else " ")
+
+    return say, lambda text: [u for u in r.api.seen if u and text in u[-1]], str(uuid.uuid4())
+
+
+def case_real_claude_cut_off(r):
+    """A server error ends the reply: once with an empty prompt, once with unsent text in it."""
+    say, asked, sid = real(r)
+    p = r.open_real(sid)
+    say(p, "please BREAK")
+    r.wait(lambda: asked("Automatic message from session-keeper"), "continued after the error", 30)
+    assert "connection error" in asked("Automatic message")[-1][-1]
+    time.sleep(3)
+    say(p, "again BREAK")
+    r.type(p, "my draft", enter=False)
+    r.wait(lambda: "left alone" in r.said(), "noticed the unsent text", 30)
+    time.sleep(1)
+    assert len(asked("Automatic message")) == 1, "typed over the user's draft"
+    assert re.search(r"[\u276f>]\s*my draft\s", r.screens()), f"the draft was changed\n{r.screens()}"
+
+
+def case_real_claude_killed(r):
+    """Killed while idle, killed in the middle of work, closed with /exit."""
+    say, asked, sid = real(r)
+    p = r.open_real(sid)
+    say(p, "first question")
+    r.wait(lambda: asked("first question"), "real Claude asked the API")
+    time.sleep(3)
+    r.kill(sid)
+    old = r.reopened(sid)
+    say(r.place(sid), "second question")
+    r.wait(lambda: asked("second question"), "it works after being reopened")
+    assert any("first question" in u for u in asked("second question")[-1]), "the conversation was lost"
+    assert not asked("Automatic message"), "must not be told to continue"
+    say(r.place(sid), "please STALL")
+    r.wait(lambda: asked("STALL"), "in the middle of work")
+    time.sleep(3)
+    r.kill(sid)
+    r.wait(lambda: asked("Automatic message from session-keeper"), "continued by itself", 40)
+    time.sleep(3)
+    r.reopened(sid)
+    n = r.said().count("reopened")
+    say(r.place(sid), "/exit")
+    r.wait(lambda: not r.pid(sid), "closed with /exit")
+    r.stays(lambda: r.said().count("reopened") == n and not r.pid(sid), "reopened after /exit")
 
 
 def contain(cmd, home):
@@ -249,13 +468,18 @@ def case_wrapper(_):
 
 OPTIONS = {"case_connection_error_continues_when_online": dict(online=False),
            "case_continue_can_be_turned_off": dict(SESSION_KEEPER_CONTINUE="off")}
+SKIP = {"case_wrapper": WIN or MAC, "case_guard_stops_only_the_biggest_job": not (WIN or MAC), "case_tmux_server_killed_comes_back": WIN,
+        "case_real_claude_cut_off": "--real" not in sys.argv, "case_real_claude_killed": "--real" not in sys.argv}
 
 
 def run(name):
     rig = None
     try:
         if name != "case_wrapper":
-            rig = Rig(name[5:25].replace("_", "-"), **OPTIONS.get(name, {}))
+            extra = dict(SESSION_KEEPER_MEMORY=str(50e9 / total_ram())) if "guard" in name else {}      # a limit of 500 MB
+            if "real" in name:
+                extra = dict(SESSION_KEEPER_CLAUDE="claude")
+            rig = (WindowsRig if WIN else Rig)(name[5:25].replace("_", "-"), **OPTIONS.get(name, {}), **extra)
         globals()[name](rig)
         return name, None
     except Exception as e:
@@ -266,8 +490,8 @@ def run(name):
 
 
 if __name__ == "__main__":
-    cases = [n for n in list(globals()) if n.startswith("case_") and all(a in n for a in sys.argv[1:])]
-    with ThreadPoolExecutor(5) as ex:
+    cases = [n for n in list(globals()) if n.startswith("case_") and not SKIP.get(n) and all(a in n for a in sys.argv[1:] if a[0] != "-")]
+    with ThreadPoolExecutor(len(cases)) as ex:
         results = list(ex.map(run, cases))
     for n, err in results:
         print(("FAIL " if err else "ok   ") + n[5:].replace("_", " ") + (f"\n     {err}" if err else ""))
