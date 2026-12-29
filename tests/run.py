@@ -6,7 +6,7 @@ Works on Linux, macOS (both need tmux) and Windows, where it opens a few console
 The cases run side by side. To run some of them, give a part of their name.
 With --real there is one more case, with the real Claude Code and a fake API (tests/fake_api.py).
 """
-import json, os, shutil, signal, socket, subprocess, sys, tempfile, time, uuid
+import json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -92,8 +92,12 @@ class Rig:
         self.keeper = subprocess.Popen(PY + [str(KEEPER), "run"], env=self.env, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
 
     def stand_in(self):
-        claude = self.home / "claude"
-        claude.write_text(f'#!/bin/bash\nexec -a claude {" ".join(PY)} {self.home}/fake.py "$@"\n')
+        claude, start = self.home / "claude", f"exec -a claude {' '.join(PY)} {self.home}/fake.py"
+        if MAC:              # Python does not keep the name there, so look like the Claude that npm used to install
+            (self.home / "claude-code").mkdir()
+            shutil.copy(self.home / "fake.py", self.home / "claude-code/cli.py")
+            start = f"exec {sys.executable} -I {self.home}/claude-code/cli.py"
+        claude.write_text(f'#!/bin/bash\n{start} "$@"\n')
         claude.chmod(0o755)
         return claude
 
@@ -244,6 +248,13 @@ class WindowsRig(Rig):
         except OSError:
             return super().said()
 
+    def screens(self):
+        out = ""
+        for _, d in self.entries():
+            r = subprocess.run(PY + [str(KEEPER), "screen", str(d["pid"])], env=self.env, capture_output=True, text=True, encoding="utf-8")
+            out += f"--- screen of {d['pid']}\n{r.stdout}\n"
+        return out
+
     def close(self):
         self.keeper.kill()
         self.keeper.wait()
@@ -371,21 +382,41 @@ def case_guard_stops_only_the_biggest_job(r):
     assert "stopped a job that took" in r.said()
 
 
-def case_real_claude(r):
-    """Killed while idle, killed in the middle of work, closed with /exit."""
-    api, sid = r.api, str(uuid.uuid4())
+def real(r):
+    """What the real cases share: installed hooks, and ways to ask and to look at what the API was asked."""
     subprocess.run(PY + [str(KEEPER), "settings", "add"], env=r.env, check=True, capture_output=True)
     if not WIN:                                      # the hooks of an installed keeper point here
         (r.home / ".local/bin").mkdir(parents=True)
         for f in KEEPER, CONTAIN:
             (r.home / ".local/bin" / f.name).symlink_to(f)
-    asked = lambda text: [u for u in api.seen if u and text in u[-1]]
 
     def say(pane, text):
         r.type(pane, text, enter=False)
         time.sleep(1)
         r.type(pane, "" if not WIN else " ")
 
+    return say, lambda text: [u for u in r.api.seen if u and text in u[-1]], str(uuid.uuid4())
+
+
+def case_real_claude_cut_off(r):
+    """A server error ends the reply: once with an empty prompt, once with unsent text in it."""
+    say, asked, sid = real(r)
+    p = r.open_real(sid)
+    say(p, "please BREAK")
+    r.wait(lambda: asked("Automatic message from session-keeper"), "continued after the error", 30)
+    assert "connection error" in asked("Automatic message")[-1][-1]
+    time.sleep(3)
+    say(p, "again BREAK")
+    r.type(p, "my draft", enter=False)
+    r.wait(lambda: "left alone" in r.said(), "noticed the unsent text", 30)
+    time.sleep(1)
+    assert len(asked("Automatic message")) == 1, "typed over the user's draft"
+    assert re.search(r"[\u276f>]\s*my draft\s", r.screens()), f"the draft was changed\n{r.screens()}"
+
+
+def case_real_claude_killed(r):
+    """Killed while idle, killed in the middle of work, closed with /exit."""
+    say, asked, sid = real(r)
     p = r.open_real(sid)
     say(p, "first question")
     r.wait(lambda: asked("first question"), "real Claude asked the API")
@@ -438,7 +469,7 @@ def case_wrapper(_):
 OPTIONS = {"case_connection_error_continues_when_online": dict(online=False),
            "case_continue_can_be_turned_off": dict(SESSION_KEEPER_CONTINUE="off")}
 SKIP = {"case_wrapper": WIN or MAC, "case_guard_stops_only_the_biggest_job": not (WIN or MAC), "case_tmux_server_killed_comes_back": WIN,
-        "case_real_claude": "--real" not in sys.argv}
+        "case_real_claude_cut_off": "--real" not in sys.argv, "case_real_claude_killed": "--real" not in sys.argv}
 
 
 def run(name):

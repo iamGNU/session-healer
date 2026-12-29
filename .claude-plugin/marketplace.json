@@ -1,12 +1,12 @@
 {
   "name": "session-keeper",
-  "description": "Keeps Claude Code sessions alive on Linux",
+  "description": "Keeps Claude Code sessions alive on Linux, macOS and Windows",
   "owner": { "name": "Akash Anand", "url": "https://github.com/iamGNU" },
   "plugins": [
     {
       "name": "session-keeper",
       "source": "./",
-      "description": "Keeps Claude Code sessions alive on Linux when memory runs out, the Wi-Fi drops or the computer restarts."
+      "description": "Keeps Claude Code sessions alive on Linux, macOS and Windows when memory runs out, the Wi-Fi drops or the computer restarts."
     }
   ]
 }

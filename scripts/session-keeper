@@ -7,7 +7,7 @@
   session-keeper run            the watcher; the installer starts it at login
   session-keeper hook           SessionStart / SessionEnd / Stop hook: notes which conversation runs where
   session-keeper settings add|remove [--dry-run]   its lines in ~/.claude/settings.json
-  session-keeper start|stop     start or stop the watcher (Windows)
+  session-keeper restart        restart the watcher, for example after changing an option
 
 A session you close yourself (/exit, Ctrl-C twice, closing the pane or tab) is not reopened.
 If it was cut off in the middle of work, it is also told to continue; one that had finished
@@ -19,7 +19,7 @@ On Linux and macOS sessions live in tmux, on Windows in Windows Terminal or a co
 On Linux systemd limits the memory of Claude's commands (claude-contain). macOS and Windows have
 nothing like that, so there the watcher adds up what they use and stops the biggest one in time.
 
-Options, one per line in ~/.config/session-keeper/options (then restart the watcher):
+Options, one per line in ~/.config/session-keeper/options (then: session-keeper restart):
   CONTINUE=off      reopen, but never send the continue message
   API=host:port     what to reach before continuing, if you use a gateway
   MEMORY=60         macOS and Windows: percent of RAM Claude's commands may use together (70)
@@ -463,7 +463,7 @@ def draft(pane):
         if "\u276f" in ln:
             ln = re.sub(r"\x1b\[(?:\d+;)*2m.*?(?=\x1b\[(?:0|22)?m|$)", "", ln.split("\u276f", 1)[1])
             return re.sub(r"\x1b\[[\d;]*m", "", ln).replace("\xa0", " ").strip()
-    return "?"                   # no prompt on screen: do not type
+    return "??"                  # no prompt on screen: do not type
 
 
 def notify(e, title):
@@ -479,9 +479,18 @@ def nudge(e, pane, text):
     if WIN:
         r = subprocess.run([python(), "-I", "-X", "utf8", __file__, "console", str(e["pid"]), text], capture_output=True, **QUIET)
         return r.returncode == 0
-    if draft(pane):
+    there = draft(pane)
+    if len(there) > 1:
         return False
-    tmux("send-keys", "-t", pane, "-l", text)
+    tmux("send-keys", "-t", pane, "-l", text[0])
+    if there:
+        # One letter: a tiny draft, or the start of grey example text with the cursor on it.
+        # Example text disappears as soon as something is typed.
+        time.sleep(0.6)
+        if draft(pane) != text[0]:
+            tmux("send-keys", "-t", pane, "BSpace")
+            return False
+    tmux("send-keys", "-t", pane, "-l", text[1:])
     time.sleep(0.7)
     tmux("send-keys", "-t", pane, "Enter")
     return True
@@ -750,10 +759,12 @@ def python(window=True):
 
 def shell_of(pid):
     """The outermost shell around Claude. It dies with the tab, but outlives a Claude that was killed."""
-    names, found = table(), None
+    names, found, watcher = table(), None, 0
+    with contextlib.suppress(OSError, ValueError):
+        watcher = json.loads(rd(STATE / "watcher.pid"))[0]       # it opened the tab, but is not part of it
     for _ in range(20):
         pid = parent(pid)
-        if not pid or names.get(pid, (0, ""))[1] not in TERMINAL:
+        if not pid or pid == watcher or names.get(pid, (0, ""))[1] not in TERMINAL:
             break
         found = [pid, proc_start(pid)]
     return found
@@ -832,17 +843,26 @@ def console(pid, text, always=False, enter=True):
         ev = (KEY * 2)(*(KEY(type=1, down=d, repeat=1, vk=vk, ch=ch) for d in (1, 0)))
         k32.WriteConsoleInputW(con[0], ev, 2, ctypes.byref(W.DWORD()))
 
-    def prompt():
-        """What stands behind the last prompt sign on the screen."""
-        i = INFO()
+    def screen():
+        i, lines = INFO(), []
         k32.GetConsoleScreenBufferInfo(con[1], ctypes.byref(i))
-        for y in range(i.win.Bottom, i.win.Top - 1, -1):
+        for y in range(i.win.Top, i.win.Bottom + 1):
             buf, n = ctypes.create_unicode_buffer(i.size.X + 1), W.DWORD()
             k32.ReadConsoleOutputCharacterW(con[1], buf, i.size.X, W._COORD(0, y), ctypes.byref(n))
-            m = re.match(r"[\s\u2502|]*[\u276f>](.*?)[\s\u2502|]*$", buf.value)
+            lines.append(buf.value.rstrip())
+        return lines
+
+    def prompt():
+        """What stands behind the last prompt sign on the screen."""
+        for ln in reversed(screen()):
+            m = re.match(r"[\s\u2502|]*[\u276f>](.*?)[\s\u2502|]*$", ln)
             if m:
                 return m[1].replace("\xa0", " ").strip()
         return None
+
+    if text is None:                     # only show it
+        print("\n".join(screen()))
+        return 0
 
     # Grey example text looks the same as a draft here. But it disappears as soon as something is typed.
     key(text[0])
@@ -1026,6 +1046,16 @@ def main():
         sys.exit(launch(sys.argv[2]))
     elif WIN and what == "console":
         sys.exit(console(sys.argv[2], sys.argv[3], "always" in sys.argv[4:], "noenter" not in sys.argv[4:]))
+    elif WIN and what == "screen":
+        sys.exit(console(sys.argv[2], None))
+    elif what == "restart":
+        if WIN:
+            stop_watcher()
+            time.sleep(1)
+            start_watcher()
+        else:
+            sys.exit(subprocess.call(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.github.iamgnu.session-keeper"] if MAC
+                                     else ["systemctl", "--user", "restart", "session-keeper"]))
     elif WIN and what in ("start", "stop"):
         {"start": start_watcher, "stop": stop_watcher}[what]()
     elif what in ("run", "seed", "status"):

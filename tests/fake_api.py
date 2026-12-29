@@ -1,7 +1,7 @@
 """A tiny stand-in for the Anthropic API, so that the real Claude Code can be tested without an account.
 
 It answers every message with "answer to: <message>". A message with the word STALL gets no answer,
-which looks like Claude being in the middle of work.
+which looks like Claude being in the middle of work. One with BREAK gets a server error after two seconds.
 """
 import json, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +20,7 @@ class Api(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("content-type", kind)
         self.send_header("content-length", str(len(body)))
+        self.send_header("x-should-retry", "false")
         self.end_headers()
         self.wfile.write(body)
 
@@ -46,6 +47,9 @@ class Api(BaseHTTPRequestHandler):
             self.server.seen.append(users)
             if "STALL" in last:
                 time.sleep(300)
+            if "BREAK" in last:
+                time.sleep(2)
+                return self.reply(b'{"type":"error","error":{"type":"api_error","message":"Internal server error"}}', code=500)
         text = f"answer to: {last[:40]}"
         usage = dict(input_tokens=10, output_tokens=5)
         msg = dict(id="msg_1", type="message", role="assistant", model=d.get("model", "x"), content=[], stop_reason=None, stop_sequence=None, usage=usage)

@@ -103,7 +103,9 @@ fi
 if [[ $uninstall ]]; then
   say "Removing session-keeper"
   edit_settings remove # first, so that no session calls a file that is gone
-  do_ systemctl --user disable --now session-keeper.service pc-cleanup.timer 2>/dev/null || true
+  for u in session-keeper.service pc-cleanup.timer; do # one by one: one that is missing would stop the other
+    do_ systemctl --user disable --now "$u" 2>/dev/null || true
+  done
   do_ systemctl --user disable tmux-server.service 2>/dev/null || true # not stopped: your sessions are in it
   # Open sessions keep the wrapper setting until they are closed, so leave one that just runs the command.
   if [[ -e $bin/claude-contain && ! $dry ]]; then

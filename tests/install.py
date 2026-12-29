@@ -112,6 +112,10 @@ ok("the installed watcher reopened it and it continued",
    wait(lambda: any(u and "Automatic message from session-keeper" in u[-1] for u in api.seen), 90))
 print("    " + run(*KEEPER, "status").strip())
 
+run(*KEEPER, "restart")
+ok("restart works, and the session is still watched", wait(lambda: entry(sid), 10))
+if WIN:
+    print((HOME / ".local/state/session-keeper/keeper.log").read_text(encoding="utf-8"))
 install("--uninstall")
 ok("uninstalling brings back the old settings", json.loads(SETTINGS.read_text(encoding="utf-8")) == before, SETTINGS.read_text())
 ok("the program is gone", not (BIN / Path(KEEPER[0]).name).exists())
