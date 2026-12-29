@@ -1,10 +1,10 @@
 {
-  "name": "session-keeper",
+  "name": "session-healer",
   "version": "1.1.0",
   "description": "Keeps Claude Code sessions alive on Linux, macOS and Windows: limits the memory of the commands Claude runs, and reopens and continues sessions that were killed or cut off.",
   "author": { "name": "Akash Anand", "url": "https://github.com/iamGNU" },
-  "homepage": "https://github.com/iamGNU/session-keeper",
-  "repository": "https://github.com/iamGNU/session-keeper",
+  "homepage": "https://github.com/iamGNU/session-healer",
+  "repository": "https://github.com/iamGNU/session-healer",
   "license": "MIT",
   "keywords": ["linux", "macos", "windows", "tmux", "memory", "oom", "resume", "sessions"]
 }
