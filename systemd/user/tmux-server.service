@@ -1,0 +1,20 @@
+# not called tmux.service: tmux-continuum disables a unit of that name each time tmux starts
+[Unit]
+Description=tmux server, independent of any terminal window
+Documentation=man:tmux(1)
+# started after login; deliberately not PartOf the desktop, so it survives a desktop crash
+After=graphical-session.target
+
+[Service]
+Type=forking
+Environment=TERM=xterm-256color COLORTERM=truecolor
+WorkingDirectory=%h
+ExecCondition=/bin/sh -c '! tmux has-session 2>/dev/null'
+# session "0" is removed by tmux-resurrect once the saved sessions are restored
+ExecStart=/bin/bash -lc 'exec tmux new-session -d -s 0'
+KillMode=process
+OOMPolicy=continue
+ManagedOOMPreference=omit
+
+[Install]
+WantedBy=graphical-session.target

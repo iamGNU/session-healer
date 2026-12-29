@@ -1,0 +1,481 @@
+#!/usr/bin/python3 -I
+"""session-keeper: reopen Claude Code sessions that were killed (RAM, desktop crash, reboot).
+
+  session-keeper hook     SessionStart / SessionEnd / Stop hook: records which conversation runs in
+                         which tmux pane (~/.claude/settings.json calls this)
+  session-keeper run      the watcher (session-keeper.service)
+  session-keeper seed     record sessions that were already running
+  session-keeper status   what is being watched
+  session-keeper forget   ID|all   stop watching
+
+A session you close yourself (/exit, Ctrl-C twice, closing the pane) is not reopened.
+If it was cut off in the middle of work, it is also told to continue; one that had finished
+just waits at its prompt. The same message goes to an open session whose reply was ended by a
+connection error, once the network is back. After a power cut or reboot sessions are reopened
+but not told to continue. Limits: MAX_CONT / MAX_CONT_DAY below.
+
+Settings (systemctl --user edit session-keeper):
+  [Service]
+  Environment=SESSION_KEEPER_CONTINUE=off     reopen, but never send the continue message
+  Environment=SESSION_KEEPER_API=host:port    what to reach before continuing, if you use a gateway
+"""
+import fcntl, json, os, re, shlex, socket, subprocess, sys, time
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("SESSION_KEEPER_STATE", HOME / ".local/state/session-keeper"))
+TMUX = ["tmux"] + shlex.split(os.environ.get("SESSION_KEEPER_TMUX", ""))
+CLAUDE = os.environ.get("SESSION_KEEPER_CLAUDE", "claude")
+TICK = float(os.environ.get("SESSION_KEEPER_TICK", 10))
+GRACE = float(os.environ.get("SESSION_KEEPER_GRACE", 20))      # dead this long before acting
+SETTLE = float(os.environ.get("SESSION_KEEPER_SETTLE", 40))    # new tmux server: let resurrect finish
+MAX_TRIES, WINDOW = 6, 3600       # reopens per session per hour
+MAX_CONT, MAX_CONT_DAY = 4, 12    # automatic "continue" messages per session, per hour / per day
+AUTO = os.environ.get("SESSION_KEEPER_CONTINUE", "on").lower() not in ("off", "0", "no", "false")
+_host, _, _port = os.environ.get("SESSION_KEEPER_API", "api.anthropic.com").partition(":")
+API = (_host, int(_port or 443))
+PROMPT = ("[Automatic message from session-keeper, not typed by the user] {why} Continue from where you left off. "
+          "First check the real state of whatever was in progress: a command may have half finished, and background "
+          "jobs may be gone. Do not redo work that is already done. This message approves nothing new: if you were "
+          "waiting for my answer or permission, ask again. If nothing is left to do, just say so.")
+MIN_FREE_MB, MAX_PSI = 1500, 20   # do not reopen into a machine that is still struggling
+KEEP_FLAGS = {"--dangerously-skip-permissions": 0, "--chrome": 0, "--no-chrome": 0, "--model": 1,
+              "--effort": 1, "--permission-mode": 1, "--allow-dangerously-skip-permissions": 0}
+SHELLS = {"bash", "zsh", "fish", "sh"}
+SEP = "\x1f"
+
+
+def sh(cmd, **kw):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15, **kw)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def tmux(*a):
+    return sh(TMUX + list(a))
+
+
+def proc_start(pid):
+    """Start time in clock ticks since boot, or None if gone/zombie."""
+    try:
+        f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return None if f[0] in "ZX" else int(f[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def argv(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
+    except OSError:
+        return []
+
+
+def boot():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def is_claude(pid):
+    a = argv(pid)
+    if not a:
+        return False
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        exe = ""
+    return os.path.basename(a[0]) == "claude" or "/claude/versions/" in exe
+
+
+def find_claude():
+    pid = os.getppid()
+    while pid > 1:
+        if is_claude(pid):
+            return pid
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            return None
+    return None
+
+
+def keep_flags(args):
+    out, i = [], 1
+    while i < len(args):
+        name, eq, _ = args[i].partition("=")
+        if name in KEEP_FLAGS:
+            out.append(args[i])
+            if KEEP_FLAGS[name] and not eq and i + 1 < len(args):
+                i += 1
+                out.append(args[i])
+        i += 1
+    return out
+
+
+def path_of(e):
+    return STATE / f"{e['pid']}-{e['start']}.json"
+
+
+def save(e):
+    STATE.mkdir(parents=True, exist_ok=True)
+    p = path_of(e)
+    t = p.with_suffix(f".tmp{os.getpid()}")
+    t.write_text(json.dumps(e, indent=1))
+    t.replace(p)
+
+
+def update(e, **kw):
+    """Merge into the file on disk: the hooks and the watcher both write it."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            cur = json.loads(path_of(e).read_text())
+        except (OSError, ValueError):
+            return
+        cur.update(kw)
+        save(cur)
+    e.update(cur)
+
+
+def history(sid, kind, add=False):
+    """Times of past reopens / continues. Kept per conversation, as each reopen is a new process."""
+    f, now = STATE / "history.json", time.time()
+    try:
+        h = json.loads(f.read_text())
+    except (OSError, ValueError):
+        h = {}
+    h = {k: [t for t in v if now - t < 86400] for k, v in h.items()}
+    k = f"{kind}:{sid}"
+    if add:
+        h.setdefault(k, []).append(now)
+        t = f.with_suffix(".tmp")
+        t.write_text(json.dumps({k: v for k, v in h.items() if v}))
+        t.replace(f)
+    return h.get(k, [])
+
+
+def may_continue(sid):
+    if not AUTO:
+        return False
+    h = history(sid, "continue")
+    return len(h) < MAX_CONT_DAY and sum(time.time() - t < WINDOW for t in h) < MAX_CONT
+
+
+def online():
+    try:
+        socket.create_connection(API, timeout=4).close()
+        return True
+    except OSError:
+        return False
+
+
+def session_file(e):
+    """Claude's own live record: status is busy, waiting (needs you) or idle."""
+    try:
+        d = json.loads((HOME / f".claude/sessions/{e['pid']}.json").read_text())
+        return d if d.get("sessionId") == e["sid"] else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def transcript_of(e):
+    t = e.get("transcript")
+    if t and os.path.exists(t):
+        return Path(t)
+    return next((HOME / ".claude/projects").glob(f"*/{e['sid']}.jsonl"), None)
+
+
+def last_turn(e):
+    """How the conversation ends: 'done', 'open' (cut off mid-work), 'net' (connection error), or None."""
+    t = transcript_of(e)
+    if not t:
+        return None
+    with open(t, "rb") as f:
+        f.seek(max(0, t.stat().st_size - 4_000_000))
+        lines = f.read().decode(errors="replace").splitlines()
+    for ln in reversed(lines):
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        if d.get("type") not in ("user", "assistant") or d.get("isSidechain") or d.get("isMeta"):
+            continue
+        m = d.get("message") or {}
+        if d["type"] == "assistant":
+            if d.get("isApiErrorMessage"):
+                return "net" if d.get("error") == "server_error" else "done"
+            return "done" if m.get("stop_reason") in ("end_turn", "stop_sequence", "refusal") else "open"
+        text = json.dumps(m.get("content"))
+        return "done" if re.search(r"\[Request interrupted by user|<command-name>|<local-command-", text[:3000]) else "open"
+    return None
+
+
+def unfinished(e):
+    end = last_turn(e)
+    if end is None:
+        return False
+    status = session_file(e).get("status") or e.get("status")
+    return end == "net" or bool(e.get("background")) or (status in ("busy", "waiting") if status else end == "open")
+
+
+def draft(pane):
+    """Text the user has typed but not sent. Dim text is only Claude Code's suggestion."""
+    for ln in reversed((tmux("capture-pane", "-e", "-p", "-t", pane) or "").splitlines()):
+        if "\u276f" in ln:
+            ln = re.sub(r"\x1b\[(?:\d+;)*2m.*?(?=\x1b\[(?:0|22)?m|$)", "", ln.split("\u276f", 1)[1])
+            return re.sub(r"\x1b\[[\d;]*m", "", ln).replace("\xa0", " ").strip()
+    return "?"                   # no prompt on screen: do not type
+
+
+def notify(e, title):
+    sh(["notify-send", "-a", "Session keeper", title, f"{(e.get('where') or ['?'])[0]} - {e['cwd']}"])
+
+
+def check_live(e, pane, mem):
+    """An open session: note its status, and restart a reply that a connection error ended."""
+    s = session_file(e)
+    status, at = s.get("status"), s.get("statusUpdatedAt")
+    if status and status != e.get("status"):
+        update(e, status=status)
+    if status != "idle" or mem.get(e["sid"]) == at or time.time() - (at or 0) / 1000 < GRACE:
+        return
+    if time.time() - at / 1000 > 86400 or last_turn(e) != "net":
+        mem[e["sid"]] = at       # nothing to do until its status changes
+        return
+    if not may_continue(e["sid"]) or not online():
+        return                   # try again next tick
+    mem[e["sid"]] = at
+    if draft(pane):
+        say(f"{e['sid']} was cut off by the network, but its prompt is not empty: left alone")
+        notify(e, "Claude was cut off - your draft is still there")
+        return
+    history(e["sid"], "continue", add=True)
+    tmux("send-keys", "-t", pane, "-l", PROMPT.format(why="A connection error ended your last reply; the network is back."))
+    time.sleep(0.7)
+    tmux("send-keys", "-t", pane, "Enter")
+    say(f"continued {e['sid']} after a connection error")
+    notify(e, "Claude continued after a connection error")
+
+
+def load_all():
+    out = []
+    for p in STATE.glob("*-*.json"):
+        try:
+            out.append(json.loads(p.read_text()))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def drop(e):
+    path_of(e).unlink(missing_ok=True)
+
+
+def server_id():
+    pid = tmux("display-message", "-p", "#{pid}")
+    return f"{boot()}:{pid}:{proc_start(pid)}" if pid else None
+
+
+def register(pid, sid, transcript, pane):
+    args = argv(pid)
+    # teammates and one-shot runs belong to whoever started them
+    if any(a.partition("=")[0] in ("-p", "--print", "--agent-id", "--parent-session-id") for a in args):
+        return
+    try:
+        cg = Path(f"/proc/{pid}/cgroup").read_text().strip().rsplit("/", 1)[-1]
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return
+    e = dict(pid=pid, start=proc_start(pid), boot=boot(), sid=sid, transcript=transcript, cwd=cwd,
+             flags=keep_flags(args), pane=pane, server=server_id(), unit=cg, since=time.time())
+    where = tmux("display-message", "-p", "-t", pane, SEP.join(("#{session_name}", "#{window_index}", "#{pane_index}")))
+    if where:
+        e["where"] = where.split(SEP)
+    save(e)
+
+
+def hook():
+    d = json.load(sys.stdin)
+    pane, pid = os.environ.get("TMUX_PANE"), find_claude()
+    if not pane or not pid or d.get("agent_id"):
+        return
+    if d.get("hook_event_name") == "SessionStart":
+        register(pid, d["session_id"], d.get("transcript_path"), pane)
+    elif d.get("hook_event_name") == "SessionEnd":
+        reason = d.get("reason")
+        for e in load_all():
+            if e["pid"] == pid and e["sid"] == d["session_id"]:
+                if reason in ("prompt_input_exit", "logout"):
+                    drop(e)
+                elif reason not in ("clear", "resume"):   # hung up or terminated: watcher decides
+                    update(e, ended=reason or "other")
+    elif d.get("hook_event_name") == "Stop":
+        n = len(d.get("background_tasks") or [])
+        for e in load_all():
+            if e["pid"] == pid and e["sid"] == d["session_id"] and e.get("background", 0) != n:
+                update(e, background=n)
+
+
+def seed():
+    for p in (HOME / ".claude/sessions").glob("*.json"):
+        try:
+            s = json.loads(p.read_text())
+            pid, sid = int(s["pid"]), s["sessionId"]
+            env = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace")
+        except (OSError, ValueError, KeyError):
+            continue
+        m = re.search(r"(?:^|\0)TMUX_PANE=(%\d+)", env)
+        if m and is_claude(pid):
+            register(pid, sid, None, m[1])
+
+
+def oom_killed(unit, since):
+    if not unit or not unit.endswith((".scope", ".service")):
+        return False
+    log = sh(["journalctl", "-q", "-o", "cat", f"--since=@{int(since)}", f"USER_UNIT={unit}"]) or ""
+    return "oom" in log.lower()
+
+
+def healthy():
+    mem = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1024
+    psi = float(re.search(r"some avg10=([\d.]+)", Path("/proc/pressure/memory").read_text())[1])
+    return mem > MIN_FREE_MB and psi < MAX_PSI
+
+
+def say(msg):
+    print(msg, flush=True)
+
+
+def panes():
+    fmt = SEP.join(("#{pane_id}", "#{session_name}", "#{window_index}", "#{pane_index}", "#{pane_current_command}", "#{pane_current_path}"))
+    out = {}
+    for ln in (tmux("list-panes", "-a", "-F", fmt) or "").splitlines():
+        f = ln.split(SEP)
+        if len(f) == 6:
+            out[f[0]] = dict(id=f[0], where=f[1:4], cmd=f[4], path=f[5])
+    return out
+
+
+def reopen(e, target, prompt):
+    cmd = f"cd {shlex.quote(e['cwd'])} && {CLAUDE} --resume " + shlex.join([e['sid']] + ([prompt] if prompt else []) + e['flags'])
+    name = (e.get("where") or ["claude"])[0]
+    if target is None:
+        if tmux("has-session", "-t", f"={name}") is None:
+            target = tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", name, "-c", e["cwd"])
+        else:
+            target = tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={name}:", "-c", e["cwd"])
+        if not target:
+            return None
+        time.sleep(1.5)
+    tmux("send-keys", "-R", "-t", target)          # undo terminal modes a killed Claude left on
+    tmux("send-keys", "-t", target, "C-u")
+    tmux("send-keys", "-t", target, "-l", cmd)
+    tmux("send-keys", "-t", target, "Enter")
+    return target
+
+
+def tick(mem):
+    srv = server_id()
+    if not srv:
+        mem["srv"] = None
+        return
+    now = time.time()
+    if mem.get("srv") != srv:
+        mem["srv"], mem["srv_seen"] = srv, now
+    entries, here = load_all(), panes()
+    live = {e["sid"] for e in entries if e["boot"] == boot() and proc_start(e["pid"]) == e["start"]}
+    for e in sorted(entries, key=lambda e: e["since"]):
+        if e["boot"] == boot() and proc_start(e["pid"]) == e["start"]:
+            p = here.get(e["pane"])
+            if p and e["server"] == srv and p["where"] != e.get("where"):
+                update(e, where=p["where"])
+            if p and e["server"] == srv:
+                check_live(e, p["id"], mem)
+            continue
+        if e["sid"] in live or not transcript_of(e) or not os.path.isdir(e["cwd"]):
+            drop(e)            # already open again, or nothing to go back to
+            continue
+        if "dead" not in e:
+            update(e, dead=now, unfinished=unfinished(e))
+        if now - e["dead"] < GRACE:
+            continue
+        target = None
+        if e["server"] == srv:
+            p = here.get(e.get("reopened_in") or e["pane"])
+            if p:
+                if p["cmd"] not in SHELLS:
+                    drop(e)    # the pane is in use for something else
+                    continue
+                target = p["id"]
+            elif not oom_killed(e["unit"], e["since"]):
+                drop(e)        # you closed the pane
+                continue
+        else:
+            if now - mem["srv_seen"] < SETTLE:
+                continue
+            p = here.get(e.get("reopened_in", ""))
+            busy = {x.get("reopened_in") for x in entries if x is not e}
+            for q in here.values():
+                if not p and q["where"] == e.get("where") and q["path"] == e["cwd"] and q["cmd"] in SHELLS and q["id"] not in busy:
+                    p = q
+            target = p["id"] if p and p["cmd"] in SHELLS else None
+        tries = [t for t in history(e["sid"], "reopen") if now - t < WINDOW]
+        if now - e.get("tried", 0) < 90:
+            continue           # still starting
+        if len(tries) >= MAX_TRIES:
+            say(f"giving up on {e['sid']} after {MAX_TRIES} tries; by hand: cd {e['cwd']} && claude --resume {e['sid']}")
+            drop(e)
+            continue
+        if not healthy():
+            say(f"waiting for memory before reopening {e['sid']}")
+            return
+        go_on = e.get("unfinished") and e["boot"] == boot() and may_continue(e["sid"])
+        if go_on and not online():
+            continue           # it could not get anywhere yet
+        history(e["sid"], "reopen", add=True)
+        if go_on:
+            history(e["sid"], "continue", add=True)
+        where = reopen(e, target, PROMPT.format(why="This session was killed while you were working and has been reopened.") if go_on else None)
+        update(e, tried=now, reopened_in=where)
+        say(f"reopened{' and continued' if go_on else ''} {e['sid']} in {(e.get('where') or ['?'])[0]} {e['reopened_in']} ({e['cwd']})")
+        notify(e, "Claude session reopened" + (" and continuing" if go_on else ""))
+        return                 # one per tick, so they do not all load at once
+
+
+def run():
+    mem = {}
+    say("watching")
+    while True:
+        try:
+            tick(mem)
+        except Exception as x:   # keep watching whatever happens
+            say(f"error: {x!r}")
+        time.sleep(TICK)
+
+
+def status():
+    for e in sorted(load_all(), key=lambda e: e["since"]):
+        ok = e["boot"] == boot() and proc_start(e["pid"]) == e["start"]
+        print(f"{'running' if ok else 'dead   '}  {'.'.join(e.get('where') or ['?']):18} {e['sid']}  {e['cwd']}  {' '.join(e['flags'])}")
+
+
+def main():
+    what = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if what == "hook":
+        try:
+            hook()
+        except Exception:
+            pass                 # never get in Claude's way
+    elif what == "forget" and len(sys.argv) > 2:
+        for e in load_all():
+            if sys.argv[2] in ("all", e["sid"]):
+                drop(e)
+    elif what in ("run", "seed", "status"):
+        {"run": run, "seed": seed, "status": status}[what]()
+    else:
+        sys.exit(__doc__)
+
+
+main()

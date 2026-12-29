@@ -1,0 +1,31 @@
+#!/bin/bash
+# Weekly cleanup (pc-cleanup.timer). Only removes things that are re-created or re-downloaded
+# on demand. Never touches projects, Claude conversations, Docker volumes or named images.
+#   pc-cleanup            clean        pc-cleanup --dry-run   only show what would go
+# Old files in /tmp (10 days) and /var/tmp (30 days) are already removed daily by systemd.
+dry=; [[ $1 == --dry-run ]] && dry=1
+before=$(df --output=avail -B1M / | tail -1)
+do_() { echo "+ $*"; [[ $dry ]] || "$@" 2>&1 | tail -2; }
+old() {  # old DIR DAYS: files neither read nor changed for DAYS
+  [[ -d $1 && ! -L $1 ]] || return
+  local f=(-xdev -type f -atime "+$2" -mtime "+$2")
+  echo "$1: $(find "$1" "${f[@]}" -printf '%s\n' | awk '{s+=$1} END{printf "%d files, %.0f MB", NR, s/1e6}') unused for $2+ days"
+  [[ $dry ]] || find "$1" "${f[@]}" -delete
+}
+old ~/.cache/pip 30
+old ~/.cache/thumbnails 30
+old ~/.cache/electron 60
+old ~/.cache/electron-builder 60
+old ~/.npm/_cacache 45
+old ~/.npm/_logs 14
+# system part: needs passwordless sudo, skipped otherwise
+if sudo -n true 2>/dev/null; then
+  do_ sudo -n apt-get clean
+  do_ sudo -n journalctl --vacuum-size=400M
+  do_ sudo -n find /var/crash -type f -name '*.crash' -mtime +7 -delete
+fi
+if docker info >/dev/null 2>&1; then
+  do_ docker builder prune -f --filter until=336h
+  do_ docker image prune -f          # untagged leftovers only
+fi
+[[ $dry ]] || echo "freed $(( $(df --output=avail -B1M / | tail -1) - before )) MB"

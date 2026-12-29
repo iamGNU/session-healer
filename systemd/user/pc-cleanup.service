@@ -1,0 +1,8 @@
+[Unit]
+Description=Weekly cleanup of caches and temporary files
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/pc-cleanup
+Nice=19
+IOSchedulingClass=idle

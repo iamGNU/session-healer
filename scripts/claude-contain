@@ -1,0 +1,23 @@
+#!/bin/bash
+# CLAUDE_CODE_SHELL_PREFIX wrapper: run each command Claude starts in its own
+# scope under claude-work.slice, so a job that eats all RAM is killed alone
+# instead of taking the Claude session (same cgroup) down with it.
+cmd="$*"
+run() { exec "${BASH:-/bin/bash}" -c "$cmd"; }
+
+# Small hooks run directly: a scope would only slow them down. To add your own, put the
+# script's file name in ~/.config/session-keeper/direct-hooks, one per line.
+names='session-keeper'
+if [[ -r ~/.config/session-keeper/direct-hooks ]]; then
+  while read -r n; do [[ $n =~ ^[A-Za-z0-9._-]+$ ]] && names+="|${n//./\\.}"; done <~/.config/session-keeper/direct-hooks
+fi
+# only when the hook is the whole command, not when a command just mentions its name
+hook='^[^[:space:];|&]*/('$names')["'\'']?([[:space:]]+[A-Za-z-]+)*[[:space:]]*$'
+[[ $cmd =~ $hook ]] && run
+
+# already inside, or no user manager to talk to: run directly
+[[ $(</proc/self/cgroup) == *claude-work.slice* ]] && run
+[[ -S ${XDG_RUNTIME_DIR:-/nonexistent}/bus ]] || run
+# kernel OOM killer: prefer these over the session and the desktop
+echo 600 2>/dev/null >/proc/self/oom_score_adj
+exec systemd-run --user --scope --quiet --collect --expand-environment=no --slice=claude-work.slice -- "${BASH:-/bin/bash}" -c "$cmd"

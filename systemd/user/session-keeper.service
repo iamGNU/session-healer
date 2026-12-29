@@ -1,0 +1,14 @@
+[Unit]
+Description=Reopen Claude Code sessions that were killed (RAM, desktop crash, reboot)
+After=tmux-server.service
+
+[Service]
+ExecStart=%h/.local/bin/session-keeper run
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=5
+OOMPolicy=continue
+ManagedOOMPreference=omit
+
+[Install]
+WantedBy=default.target

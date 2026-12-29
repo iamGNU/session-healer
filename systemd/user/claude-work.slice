@@ -1,0 +1,15 @@
+[Unit]
+Description=Commands started by Claude Code (builds, renders, scripts), memory-capped as a group
+
+[Slice]
+# Percent of your RAM and swap. Slowed down at MemoryHigh, killed at MemoryMax.
+# The rest stays free for the desktop and for the Claude sessions themselves.
+MemoryHigh=58%
+MemoryMax=70%
+MemorySwapMax=40%
+CPUWeight=60
+IOWeight=60
+# under sustained pressure systemd-oomd kills one job in here, not the desktop
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=50%
+ManagedOOMMemoryPressureDurationSec=10s

@@ -1,0 +1,10 @@
+{
+  "name": "session-keeper",
+  "version": "1.0.0",
+  "description": "Keeps Claude Code sessions alive on Linux: caps the memory of the commands Claude runs, and reopens and continues sessions that were killed or cut off.",
+  "author": { "name": "Akash Anand", "url": "https://github.com/iamGNU" },
+  "homepage": "https://github.com/iamGNU/session-keeper",
+  "repository": "https://github.com/iamGNU/session-keeper",
+  "license": "MIT",
+  "keywords": ["linux", "tmux", "systemd", "memory", "oom", "resume", "sessions"]
+}
