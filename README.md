@@ -1,5 +1,7 @@
 # session-keeper
 
+[![test](https://github.com/iamGNU/session-keeper/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/iamGNU/session-keeper/actions)
+
 **Keeps your [Claude Code](https://claude.com/claude-code) sessions alive on Linux, Mac and Windows.** If one gets killed, it opens again by itself and carries on where it stopped.
 
 Two things usually end a long session: the computer runs out of memory, or the Wi-Fi drops. session-keeper handles both.
@@ -33,7 +35,7 @@ Two things usually end a long session: the computer runs out of memory, or the W
 
 The memory protection is strongest on Linux. On Mac and Windows, a job that fills the memory within a second or two can be faster than the check.
 
-**How well is it tested?** It is in daily use on Ubuntu 26.04. On Ubuntu 24.04, macOS and Windows, [automatic tests](https://github.com/iamGNU/session-keeper/actions) install it, kill the real Claude Code in the middle of work, and check that it comes back and continues. Nobody has used it for long on a Mac or on Windows yet, so please [tell me](https://github.com/iamGNU/session-keeper/issues) how it goes.
+**How well is it tested?** It is in daily use on Ubuntu 26.04. On Ubuntu 24.04, macOS (Apple chip) and Windows, [automatic tests](https://github.com/iamGNU/session-keeper/actions) install it, kill the real Claude Code in the middle of work, and check that it comes back and continues. Intel Macs are not tested, and nobody has used it for long on a Mac or on Windows yet, so please [tell me](https://github.com/iamGNU/session-keeper/issues) how it goes.
 
 ## Install
 
