@@ -1,13 +1,13 @@
 #!/usr/bin/python3 -I
-"""session-keeper: reopen Claude Code sessions that were killed (memory, crash, restart).
+"""session-healer: reopen Claude Code sessions that were killed (memory, crash, restart).
 
-  session-keeper status         what is being watched
-  session-keeper forget ID|all  stop watching
-  session-keeper seed           also watch sessions that were already running
-  session-keeper run            the watcher; the installer starts it at login
-  session-keeper hook           SessionStart / SessionEnd / Stop hook: notes which conversation runs where
-  session-keeper settings add|remove [--dry-run]   its lines in ~/.claude/settings.json
-  session-keeper restart        restart the watcher, for example after changing an option
+  session-healer status         what is being watched
+  session-healer forget ID|all  stop watching
+  session-healer seed           also watch sessions that were already running
+  session-healer run            the watcher; the installer starts it at login
+  session-healer hook           SessionStart / SessionEnd / Stop hook: notes which conversation runs where
+  session-healer settings add|remove [--dry-run]   its lines in ~/.claude/settings.json
+  session-healer restart        restart the watcher, for example after changing an option
 
 A session you close yourself (/exit, Ctrl-C twice, closing the pane or tab) is not reopened.
 If it was cut off in the middle of work, it is also told to continue; one that had finished
@@ -19,7 +19,7 @@ On Linux and macOS sessions live in tmux, on Windows in Windows Terminal or a co
 On Linux systemd limits the memory of Claude's commands (claude-contain). macOS and Windows have
 nothing like that, so there the watcher adds up what they use and stops the biggest one in time.
 
-Options, one per line in ~/.config/session-keeper/options (then: session-keeper restart):
+Options, one per line in ~/.config/session-healer/options (then: session-healer restart):
   CONTINUE=off      reopen, but never send the continue message
   API=host:port     what to reach before continuing, if you use a gateway
   MEMORY=60         macOS and Windows: percent of RAM Claude's commands may use together (70)
@@ -34,20 +34,20 @@ else:
     import fcntl
 
 HOME = Path.home()
-CONFIG = HOME / ".config/session-keeper/options"
-STATE = Path(os.environ.get("SESSION_KEEPER_STATE", HOME / ".local/state/session-keeper"))
-TMUX = ["tmux"] + shlex.split(os.environ.get("SESSION_KEEPER_TMUX", ""))
-CLAUDE = os.environ.get("SESSION_KEEPER_CLAUDE", "claude")
-TICK = float(os.environ.get("SESSION_KEEPER_TICK", 10))
-GRACE = float(os.environ.get("SESSION_KEEPER_GRACE", 20))      # dead this long before acting
-SETTLE = float(os.environ.get("SESSION_KEEPER_SETTLE", 40))    # new tmux server: let resurrect finish
+CONFIG = HOME / ".config/session-healer/options"
+STATE = Path(os.environ.get("SESSION_HEALER_STATE", HOME / ".local/state/session-healer"))
+TMUX = ["tmux"] + shlex.split(os.environ.get("SESSION_HEALER_TMUX", ""))
+CLAUDE = os.environ.get("SESSION_HEALER_CLAUDE", "claude")
+TICK = float(os.environ.get("SESSION_HEALER_TICK", 10))
+GRACE = float(os.environ.get("SESSION_HEALER_GRACE", 20))      # dead this long before acting
+SETTLE = float(os.environ.get("SESSION_HEALER_SETTLE", 40))    # new tmux server: let resurrect finish
 MAX_TRIES, WINDOW = 6, 3600       # reopens per session per hour
 MAX_CONT, MAX_CONT_DAY = 4, 12    # automatic "continue" messages per session, per hour / per day
 
 
 def option(name, default):
-    if "SESSION_KEEPER_" + name in os.environ:
-        return os.environ["SESSION_KEEPER_" + name]
+    if "SESSION_HEALER_" + name in os.environ:
+        return os.environ["SESSION_HEALER_" + name]
     try:
         found = re.findall(rf"^\s*{name}\s*=\s*(.*?)\s*$", CONFIG.read_text(encoding="utf-8-sig"), re.M)
     except OSError:
@@ -59,7 +59,7 @@ AUTO = option("CONTINUE", "on").lower() not in ("off", "0", "no", "false")
 _host, _, _port = option("API", "api.anthropic.com").partition(":")
 API = (_host, int(_port or 443))
 MEMORY = float(option("MEMORY", "70").rstrip("% "))
-PROMPT = ("[Automatic message from session-keeper, not typed by the user] {why} Continue from where you left off. "
+PROMPT = ("[Automatic message from session-healer, not typed by the user] {why} Continue from where you left off. "
           "First check the real state of whatever was in progress: a command may have half finished, and background "
           "jobs may be gone. Do not redo work that is already done. This message approves nothing new: if you were "
           "waiting for my answer or permission, ask again. If nothing is left to do, just say so.")
@@ -477,7 +477,7 @@ def notify(e, title):
     if MAC:
         sh(["/usr/bin/osascript", "-e", "on run a", "-e", "display notification (item 2 of a) with title (item 1 of a)", "-e", "end run", title, text])
     elif not WIN:                # on Windows the new tab is there to see
-        sh(["notify-send", "-a", "Session keeper", title, text])
+        sh(["notify-send", "-a", "Session Healer", title, text])
 
 
 def nudge(e, pane, text):
@@ -529,7 +529,11 @@ def load_all():
     out = []
     for p in STATE.glob("*-*.json"):
         try:
-            out.append(json.loads(rd(p)))
+            e = json.loads(rd(p))
+            if not e.get("forgotten"):
+                out.append(e)
+            elif not alive(e):
+                drop(e)
         except (OSError, ValueError):
             pass
     return out
@@ -591,21 +595,42 @@ def hook():
                 update(e, background=n)
 
 
-def seed():
+def seed(only=None, skip=None):
+    """Watch sessions that are running, from Claude's own list. only: just these (pid, start); skip: collects hopeless ones."""
     for p in (HOME / ".claude/sessions").glob("*.json"):
         try:
             s = json.loads(rd(p))
             pid, sid, cwd = int(s["pid"]), s["sessionId"], s["cwd"]
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if not is_claude(pid) or s.get("kind", "interactive") != "interactive" or s.get("entrypoint", "cli") != "cli":
+        key = (pid, proc_start(pid))
+        if only is not None and key not in only:
             continue
-        pane = None
-        if not WIN:
-            pane = pane_of(pid)
-            if not pane:
-                continue
-        register(pid, sid, None, pane, cwd)
+        pane = None if WIN else pane_of(pid)
+        if is_claude(pid) and s.get("kind", "interactive") == "interactive" and s.get("entrypoint", "cli") == "cli" and (WIN or pane):
+            register(pid, sid, None, pane, cwd)
+            if only is not None and path_of(dict(pid=pid, start=key[1])).exists():
+                say(f"found {sid}, which had not reported its start")
+        if skip is not None:
+            skip.add(key)
+
+
+def find_unreported(mem):
+    """The start hook can fail or run out of time on a busy computer. Do not leave such a session alone.
+
+    Only after two looks in a row: one that was just closed is still running for a moment.
+    """
+    skip, new = mem.setdefault("skip", set()), set()
+    for p in (HOME / ".claude/sessions").glob("*.json"):
+        with contextlib.suppress(ValueError):
+            pid = int(p.stem)
+            key = (pid, proc_start(pid))
+            if key[1] and key not in skip and not path_of(dict(pid=pid, start=key[1])).exists():
+                new.add(key)
+    again = new & mem.get("unreported", set())
+    mem["unreported"] = new
+    if again:
+        seed(again, skip)
 
 
 def pane_of(pid):
@@ -632,7 +657,7 @@ def oom_killed(unit, since):
 def say(msg):
     if not WIN:
         return print(msg, flush=True)
-    f = STATE / "keeper.log"     # the watcher has no console there
+    f = STATE / "healer.log"     # the watcher has no console there
     with contextlib.suppress(OSError):
         if f.exists() and f.stat().st_size > 1_000_000:
             f.replace(f.with_suffix(".old.log"))
@@ -967,12 +992,13 @@ def run():
                 threading.Thread(target=guard, daemon=True).start()
             while True:
                 try:
+                    find_unreported(mem)
                     (tick_windows if WIN else tick)(mem)
                 except Exception as x:   # keep watching whatever happens
                     say(f"error: {x!r}")
                 time.sleep(TICK)
     except OSError:
-        sys.exit("session-keeper is already running")
+        sys.exit("session-healer is already running")
 
 
 def settings(what, dry):
@@ -986,8 +1012,8 @@ def settings(what, dry):
     if WIN:
         hook = dict(command=python(), args=["-I", "-X", "utf8", os.path.abspath(__file__), "hook"])
     else:
-        hook = dict(command="$HOME/.local/bin/session-keeper hook")
-    ours = lambda h: "session-keeper" in " ".join([h.get("command", "")] + h.get("args", [])) and (h.get("command", "") + " ".join(h.get("args", []))).endswith("hook")
+        hook = dict(command="$HOME/.local/bin/session-healer hook")
+    ours = lambda h: re.search("session-(healer|keeper)", " ".join([h.get("command", "")] + h.get("args", []))) and (h.get("command", "") + " ".join(h.get("args", []))).endswith("hook")
     prefix = None if WIN or MAC else str(HOME / ".local/bin/claude-contain")
     before = json.dumps(d)
     env, hooks = d.setdefault("env", {}), d.setdefault("hooks", {})
@@ -999,7 +1025,7 @@ def settings(what, dry):
         env.pop("CLAUDE_CODE_SHELL_PREFIX", None) if prefix else None
         if env.get("CLAUDE_CODE_MAX_RETRIES") == "15":
             del env["CLAUDE_CODE_MAX_RETRIES"]
-    want = dict(type="command", **hook, timeout=10 if WIN else 5)
+    want = dict(type="command", **hook, timeout=20)      # it takes a fraction of a second, but computers can be busy
     for ev in ("SessionStart", "SessionEnd", "Stop"):
         groups = hooks.get(ev, [])
         if what == "add" and any(h == want for g in groups for h in g.get("hooks", [])):
@@ -1019,7 +1045,7 @@ def settings(what, dry):
         return print(f"  would edit: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     if text:
-        b = path.with_name(f"{path.name}.bak-session-keeper-{time.strftime('%Y%m%d-%H%M%S')}")
+        b = path.with_name(f"{path.name}.bak-session-healer-{time.strftime('%Y%m%d-%H%M%S')}")
         shutil.copy2(path, b)
         print(f"  backup: {b}")
     mode = path.stat().st_mode if text else None
@@ -1045,7 +1071,7 @@ def main():
     elif what == "forget" and len(sys.argv) > 2:
         for e in load_all():
             if sys.argv[2] in ("all", e["sid"]):
-                drop(e)
+                update(e, forgotten=True)      # the note stays while it runs, or it would be found again
     elif what == "settings" and len(sys.argv) > 2 and sys.argv[2] in ("add", "remove"):
         settings(sys.argv[2], "--dry-run" in sys.argv)
     elif WIN and what == "launch":
@@ -1064,8 +1090,8 @@ def main():
             time.sleep(1)
             start_watcher()
         else:
-            sys.exit(subprocess.call(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.github.iamgnu.session-keeper"] if MAC
-                                     else ["systemctl", "--user", "restart", "session-keeper"]))
+            sys.exit(subprocess.call(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.github.iamgnu.session-healer"] if MAC
+                                     else ["systemctl", "--user", "restart", "session-healer"]))
     elif WIN and what in ("start", "stop"):
         {"start": start_watcher, "stop": stop_watcher}[what]()
     elif what in ("run", "seed", "status"):

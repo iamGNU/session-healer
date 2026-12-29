@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Tests the keeper with a stand-in for Claude, on its own tmux server and in its own home folder.
+"""Tests the healer with a stand-in for Claude, on its own tmux server and in its own home folder.
 
 Your real sessions, settings and tmux are not touched, and nothing is sent to Anthropic.
 Works on Linux, macOS (both need tmux) and Windows, where it opens a few console windows.
@@ -16,9 +16,9 @@ import fake_api
 
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 PY = [sys.executable, "-I", "-X", "utf8"]
-KEEPER, CONTAIN = ROOT / "scripts/session-keeper", ROOT / "scripts/claude-contain"
+HEALER, CONTAIN = ROOT / "scripts/session-healer", ROOT / "scripts/claude-contain"
 
-# Behaves like Claude as far as the keeper can see: process name, hooks, transcript, status file, prompt.
+# Behaves like Claude as far as the healer can see: process name, hooks, transcript, status file, prompt.
 FAKE = r'''
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
@@ -30,14 +30,14 @@ prompt = rest[0] if rest and not rest[0].startswith("--") else ""
 tr = home / f".claude/projects/p/{sid}.jsonl"
 tr.parent.mkdir(parents=True, exist_ok=True)
 def hook(ev, **kw):
-    subprocess.run([PY, "-I", "-X", "utf8", os.environ["FAKE_KEEPER"], "hook"], text=True,
+    subprocess.run([PY, "-I", "-X", "utf8", os.environ["FAKE_HEALER"], "hook"], text=True,
                    input=json.dumps(dict(hook_event_name=ev, session_id=sid, transcript_path=str(tr), cwd=os.getcwd(), **kw)))
 def log(d):
     with open(tr, "a") as f: f.write(json.dumps(d) + "\n")
 def status(s):
     p = home / f".claude/sessions/{os.getpid()}.json"
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(dict(pid=os.getpid(), sessionId=sid, status=s, statusUpdatedAt=int(time.time() * 1000))))
+    p.write_text(json.dumps(dict(pid=os.getpid(), sessionId=sid, cwd=os.getcwd(), status=s, statusUpdatedAt=int(time.time() * 1000))))
 HOG = "import subprocess, sys; subprocess.call([sys.executable, '-c', 'import os, time; x = os.urandom(1 << 20) * %d; time.sleep(60)'])"
 def job(mb):
     p = subprocess.Popen([PY, "-c", HOG % mb])
@@ -51,7 +51,7 @@ def turn(text):
     else: log(dict(type="assistant", message=dict(stop_reason="end_turn")))
     status("idle")
 got("start", prompt)
-hook("SessionStart")
+if not (home / "no-start-hook").exists(): hook("SessionStart")
 status("idle")
 if prompt: turn(prompt)
 while True:
@@ -66,11 +66,11 @@ while True:
 
 
 class Rig:
-    """One isolated home folder, tmux server and keeper."""
+    """One isolated home folder, tmux server and healer."""
 
     def __init__(self, name, online=True, **env):
-        self.home = Path(tempfile.mkdtemp(prefix=f"keeper-test-{name}-"))
-        self.sock, self.log = f"keeper-test-{name}-{os.getpid()}", self.home / "keeper.log"
+        self.home = Path(tempfile.mkdtemp(prefix=f"healer-test-{name}-"))
+        self.sock, self.log = f"healer-test-{name}-{os.getpid()}", self.home / "healer.log"
         self.net = socket.socket()
         self.net.bind(("127.0.0.1", 0))
         if online:
@@ -79,17 +79,17 @@ class Rig:
         (self.home / "work").mkdir()
         (self.home / ".bashrc").write_text("PS1='$ '\n")
         claude = self.stand_in()
-        self.env = dict(self.base_env(), **{"SESSION_KEEPER_CLAUDE": str(claude), "SESSION_KEEPER_TERMINAL": "window", **env},
-                        FAKE_PY=sys.executable, FAKE_KEEPER=str(KEEPER), SESSION_KEEPER_TMUX=f"-L {self.sock} -f /dev/null",
-                        SESSION_KEEPER_STATE=str(self.home / "state"),
-                        SESSION_KEEPER_API=f"127.0.0.1:{self.net.getsockname()[1]}", SESSION_KEEPER_TICK="0.4",
-                        SESSION_KEEPER_GRACE="1.5", SESSION_KEEPER_SETTLE="2")
-        self.api = fake_api.start(self.home, [self.home / "work"]) if "SESSION_KEEPER_CLAUDE" in env else None
+        self.env = dict(self.base_env(), **{"SESSION_HEALER_CLAUDE": str(claude), "SESSION_HEALER_TERMINAL": "window", **env},
+                        FAKE_PY=sys.executable, FAKE_HEALER=str(HEALER), SESSION_HEALER_TMUX=f"-L {self.sock} -f /dev/null",
+                        SESSION_HEALER_STATE=str(self.home / "state"),
+                        SESSION_HEALER_API=f"127.0.0.1:{self.net.getsockname()[1]}", SESSION_HEALER_TICK="0.4",
+                        SESSION_HEALER_GRACE="1.5", SESSION_HEALER_SETTLE="2")
+        self.api = fake_api.start(self.home, [self.home / "work"]) if "SESSION_HEALER_CLAUDE" in env else None
         self.server()
-        self.start_keeper()
+        self.start_healer()
 
-    def start_keeper(self):
-        self.keeper = subprocess.Popen(PY + [str(KEEPER), "run"], env=self.env, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
+    def start_healer(self):
+        self.healer = subprocess.Popen(PY + [str(HEALER), "run"], env=self.env, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
 
     def stand_in(self):
         claude, start = self.home / "claude", f"exec -a claude {' '.join(PY)} {self.home}/fake.py"
@@ -185,17 +185,17 @@ class Rig:
             if cond():
                 return
             time.sleep(0.2)
-        raise AssertionError(f"timed out: {what}\nkeeper said:\n{self.said()}\nstand-in got: {self.got()}\n{self.screens()}")
+        raise AssertionError(f"timed out: {what}\nhealer said:\n{self.said()}\nstand-in got: {self.got()}\n{self.screens()}")
 
     def stays(self, cond, what, secs=6):
         end = time.time() + secs
         while time.time() < end:
-            assert cond(), f"{what}\nkeeper said:\n{self.said()}\nstand-in got: {self.got()}\n{self.screens()}"
+            assert cond(), f"{what}\nhealer said:\n{self.said()}\nstand-in got: {self.got()}\n{self.screens()}"
             time.sleep(0.2)
 
     def close(self):
-        self.keeper.kill()
-        self.keeper.wait()
+        self.healer.kill()
+        self.healer.wait()
         self.tmux("kill-server")
         self.net.close()
         shutil.rmtree(self.home, ignore_errors=True)
@@ -213,7 +213,7 @@ class WindowsRig(Rig):
         return claude
 
     def base_env(self):
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CLAUDE", "SESSION_KEEPER"))}
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CLAUDE", "SESSION_HEALER"))}
         return dict(env, USERPROFILE=str(self.home), HOME=str(self.home))
 
     def server(self):
@@ -235,7 +235,7 @@ class WindowsRig(Rig):
         return dict(sid=sid)
 
     def type(self, pane, text, enter=True):
-        r = subprocess.run(PY + [str(KEEPER), "console", str(self.pid(pane["sid"])), text, "always"] + ([] if enter else ["noenter"]), env=self.env)
+        r = subprocess.run(PY + [str(HEALER), "console", str(self.pid(pane["sid"])), text, "always"] + ([] if enter else ["noenter"]), env=self.env)
         assert r.returncode == 0, f"could not type into the window: {r.returncode}"
 
     def close_pane(self, pane):
@@ -244,20 +244,20 @@ class WindowsRig(Rig):
 
     def said(self):
         try:
-            return (self.home / "state/keeper.log").read_text(encoding="utf-8")
+            return (self.home / "state/healer.log").read_text(encoding="utf-8")
         except OSError:
             return super().said()
 
     def screens(self):
         out = ""
         for _, d in self.entries():
-            r = subprocess.run(PY + [str(KEEPER), "screen", str(d["pid"])], env=self.env, capture_output=True, text=True, encoding="utf-8")
+            r = subprocess.run(PY + [str(HEALER), "screen", str(d["pid"])], env=self.env, capture_output=True, text=True, encoding="utf-8")
             out += f"--- screen of {d['pid']}\n{r.stdout}\n"
         return out
 
     def close(self):
-        self.keeper.kill()
-        self.keeper.wait()
+        self.healer.kill()
+        self.healer.wait()
         for _, d in list(self.entries()):
             for pid in [d["pid"], (d.get("shell") or [None])[0]]:
                 if pid:
@@ -299,7 +299,7 @@ def case_killed_while_working_reopens_and_continues(r):
     r.send(p, "work")
     r.kill()
     r.wait(lambda: len(r.got("start")) == 2, "reopened")
-    assert r.got("start")[1].startswith("[Automatic message from session-keeper"), r.got()
+    assert r.got("start")[1].startswith("[Automatic message from session-healer"), r.got()
     r.wait(r.pid, "registered again")
     flags = next(d["flags"] for _, d in r.entries() if d["pid"] == r.pid())
     assert flags == ["--model", "test"], f"start options were lost: {flags}"
@@ -308,13 +308,13 @@ def case_killed_while_working_reopens_and_continues(r):
 def case_restart_of_the_computer_reopens_but_waits(r):
     p = r.open()
     r.send(p, "work")
-    r.keeper.kill()                                  # as in a restart: everything is gone ...
-    r.keeper.wait()
+    r.healer.kill()                                  # as in a restart: everything is gone ...
+    r.healer.wait()
     r.kill()
     time.sleep(0.5)
     for f, d in list(r.entries()):                   # ... and what is left on disk is from an earlier start
         f.write_text(json.dumps(dict(d, boot="earlier", server="earlier")), encoding="utf-8")
-    r.start_keeper()
+    r.start_healer()
     r.wait(lambda: len(r.got("start")) == 2, "reopened")
     assert r.got("start")[1] == "", "must not be told to continue after a restart"
 
@@ -368,6 +368,28 @@ def case_continue_can_be_turned_off(r):
     assert r.got("start")[1] == "", r.got()
 
 
+def case_session_that_did_not_report_is_found(r):
+    (r.home / "no-start-hook").touch()                 # the hook failed or ran out of time
+    p = r.open()
+    assert "had not reported" in r.said(), r.said()
+    r.send(p, "work")
+    r.kill()
+    r.wait(lambda: len(r.got("start")) == 2, "reopened")
+    r.wait(r.pid, "found again")
+
+
+def case_forgotten_session_stays_forgotten(r):
+    p = r.open()
+    r.send(p, "hello")
+    pid = r.pid()
+    subprocess.run(PY + [str(HEALER), "forget", "all"], env=r.env, check=True)
+    time.sleep(2)
+    assert "s1" not in subprocess.run(PY + [str(HEALER), "status"], env=r.env, capture_output=True, text=True).stdout
+    os.kill(pid, signal.SIGTERM if WIN else signal.SIGKILL)
+    r.stays(lambda: len(r.got("start")) == 1, "a forgotten session was reopened")
+    assert not list(r.entries()), "its note was left behind"
+
+
 def case_guard_stops_only_the_biggest_job(r):
     p = r.open()
     r.type(p, "job 20")
@@ -384,10 +406,10 @@ def case_guard_stops_only_the_biggest_job(r):
 
 def real(r):
     """What the real cases share: installed hooks, and ways to ask and to look at what the API was asked."""
-    subprocess.run(PY + [str(KEEPER), "settings", "add"], env=r.env, check=True, capture_output=True)
-    if not WIN:                                      # the hooks of an installed keeper point here
+    subprocess.run(PY + [str(HEALER), "settings", "add"], env=r.env, check=True, capture_output=True)
+    if not WIN:                                      # the hooks of an installed healer point here
         (r.home / ".local/bin").mkdir(parents=True)
-        for f in KEEPER, CONTAIN:
+        for f in HEALER, CONTAIN:
             (r.home / ".local/bin" / f.name).symlink_to(f)
 
     def say(pane, text):
@@ -403,7 +425,7 @@ def case_real_claude_cut_off(r):
     say, asked, sid = real(r)
     p = r.open_real(sid)
     say(p, "please BREAK")
-    r.wait(lambda: asked("Automatic message from session-keeper"), "continued after the error", 30)
+    r.wait(lambda: asked("Automatic message from session-healer"), "continued after the error", 30)
     assert "connection error" in asked("Automatic message")[-1][-1]
     time.sleep(3)
     say(p, "again BREAK")
@@ -431,7 +453,7 @@ def case_real_claude_killed(r):
     r.wait(lambda: asked("STALL"), "in the middle of work")
     time.sleep(3)
     r.kill(sid)
-    r.wait(lambda: asked("Automatic message from session-keeper"), "continued by itself", 40)
+    r.wait(lambda: asked("Automatic message from session-healer"), "continued by itself", 40)
     time.sleep(3)
     r.reopened(sid)
     n = r.said().count("reopened")
@@ -449,25 +471,25 @@ def contain(cmd, home):
 
 
 def case_wrapper(_):
-    with tempfile.TemporaryDirectory(prefix="keeper-test-") as h:
+    with tempfile.TemporaryDirectory(prefix="healer-test-") as h:
         h = Path(h)
         inside = lambda c: "claude-work.slice" in contain(c, h)[1]
         assert inside("cat /proc/self/cgroup"), "a normal command was not contained"
-        assert inside(": session-keeper; cat /proc/self/cgroup"), "mentioning the keeper skipped the limit"
-        assert inside(f"{KEEPER} --help 2>/dev/null; cat /proc/self/cgroup"), "a longer command skipped the limit"
+        assert inside(": session-healer; cat /proc/self/cgroup"), "mentioning the healer skipped the limit"
+        assert inside(f"{HEALER} --help 2>/dev/null; cat /proc/self/cgroup"), "a longer command skipped the limit"
         hook = h / "my-hook.sh"
         hook.write_text("#!/bin/bash\ncat /proc/self/cgroup\n")
         hook.chmod(0o755)
         assert inside(f"{hook} start"), "an unlisted hook must be contained"
-        (h / ".config/session-keeper").mkdir(parents=True)
-        (h / ".config/session-keeper/direct-hooks").write_text("my-hook.sh\n")
+        (h / ".config/session-healer").mkdir(parents=True)
+        (h / ".config/session-healer/direct-hooks").write_text("my-hook.sh\n")
         assert not inside(f"{hook} start"), "a listed hook should run directly"
         code, out = contain("x='a  b'; echo \"$x\" '$HOME' $((1+1)); exit 7", h)
         assert (code, out) == (7, "a  b $HOME 2\n"), f"command was changed: {code} {out!r}"
 
 
 OPTIONS = {"case_connection_error_continues_when_online": dict(online=False),
-           "case_continue_can_be_turned_off": dict(SESSION_KEEPER_CONTINUE="off")}
+           "case_continue_can_be_turned_off": dict(SESSION_HEALER_CONTINUE="off")}
 SKIP = {"case_wrapper": WIN or MAC, "case_guard_stops_only_the_biggest_job": not (WIN or MAC), "case_tmux_server_killed_comes_back": WIN,
         "case_real_claude_cut_off": "--real" not in sys.argv, "case_real_claude_killed": "--real" not in sys.argv}
 
@@ -476,9 +498,9 @@ def run(name):
     rig = None
     try:
         if name != "case_wrapper":
-            extra = dict(SESSION_KEEPER_MEMORY=str(50e9 / total_ram())) if "guard" in name else {}      # a limit of 500 MB
+            extra = dict(SESSION_HEALER_MEMORY=str(50e9 / total_ram())) if "guard" in name else {}      # a limit of 500 MB
             if "real" in name:
-                extra = dict(SESSION_KEEPER_CLAUDE="claude")
+                extra = dict(SESSION_HEALER_CLAUDE="claude")
             rig = (WindowsRig if WIN else Rig)(name[5:25].replace("_", "-"), **OPTIONS.get(name, {}), **extra)
         globals()[name](rig)
         return name, None

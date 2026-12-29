@@ -3,7 +3,7 @@ Description=Reopen Claude Code sessions that were killed (RAM, desktop crash, re
 After=tmux-server.service
 
 [Service]
-ExecStart=%h/.local/bin/session-keeper run
+ExecStart=%h/.local/bin/session-healer run
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=always
 RestartSec=5

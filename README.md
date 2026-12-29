@@ -1,10 +1,10 @@
-# session-keeper
+# Session Healer
 
-[![test](https://github.com/iamGNU/session-keeper/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/iamGNU/session-keeper/actions)
+[![test](https://github.com/iamGNU/session-healer/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/iamGNU/session-healer/actions)
 
 **Keeps your [Claude Code](https://claude.com/claude-code) sessions alive on Linux, Mac and Windows.** If one gets killed, it opens again by itself and carries on where it stopped.
 
-Two things usually end a long session: the computer runs out of memory, or the Wi-Fi drops. session-keeper handles both.
+Two things usually end a long session: the computer runs out of memory, or the Wi-Fi drops. session-healer handles both.
 
 | What happens | Without it | With it |
 |---|---|---|
@@ -31,19 +31,19 @@ Two things usually end a long session: the computer runs out of memory, or the W
 | Which sessions are reopened | Those inside tmux | Those inside tmux | Those in a terminal window |
 | Where they reopen | In the same tmux pane | In the same tmux pane | In a new tab of Windows Terminal |
 | After a restart | When you log in. Without a desktop, when you start tmux | When you start tmux | When you log in |
-| When memory runs out | Linux itself stops the job, at a fixed limit | session-keeper checks every 2 seconds and stops the biggest job | Same as on a Mac |
+| When memory runs out | Linux itself stops the job, at a fixed limit | session-healer checks every 2 seconds and stops the biggest job | Same as on a Mac |
 
 The memory protection is strongest on Linux. On Mac and Windows, a job that fills the memory within a second or two can be faster than the check.
 
-**How well is it tested?** It is in daily use on Ubuntu 26.04. On Ubuntu 24.04, macOS (Apple chip) and Windows, [automatic tests](https://github.com/iamGNU/session-keeper/actions) install it, kill the real Claude Code in the middle of work, and check that it comes back and continues. Intel Macs are not tested, and nobody has used it for long on a Mac or on Windows yet, so please [tell me](https://github.com/iamGNU/session-keeper/issues) how it goes.
+**How well is it tested?** It is in daily use on Ubuntu 26.04. On Ubuntu 24.04, macOS (Apple chip) and Windows, [automatic tests](https://github.com/iamGNU/session-healer/actions) install it, kill the real Claude Code in the middle of work, and check that it comes back and continues. Intel Macs are not tested, and nobody has used it for long on a Mac or on Windows yet, so please [tell me](https://github.com/iamGNU/session-healer/issues) how it goes.
 
 ## Install
 
 ### Option 1: with one script
 
 ```bash
-git clone https://github.com/iamGNU/session-keeper.git
-cd session-keeper
+git clone https://github.com/iamGNU/session-healer.git
+cd session-healer
 ./install.sh
 ```
 
@@ -60,11 +60,11 @@ To see what it would do first, add `--dry-run` (on Windows `-DryRun`).
 Type these two lines in Claude Code:
 
 ```
-/plugin marketplace add iamGNU/session-keeper
-/plugin install session-keeper@session-keeper
+/plugin marketplace add iamGNU/session-healer
+/plugin install session-healer@session-healer
 ```
 
-Then start a new session and say **"set up session-keeper"**. This adds a skill, so Claude can also check it, change the limits and find problems for you later.
+Then start a new session and say **"set up session-healer"**. This adds a skill, so Claude can also check it, change the limits and find problems for you later.
 
 ### After installing
 
@@ -82,30 +82,30 @@ Restart the Claude sessions that are open, so that they get the memory limit too
 There is nothing to do. Use Claude as usual, on Linux and Mac inside tmux. If you want to look:
 
 ```bash
-session-keeper status                      # sessions being watched
-session-keeper forget all                  # stop watching the current sessions
+session-healer status                      # sessions being watched
+session-healer forget all                  # stop watching the current sessions
 ```
 
 What it did, and why, is in its log:
 
 | | |
 |---|---|
-| Linux | `journalctl --user -u session-keeper -e` |
-| Mac | `~/Library/Logs/session-keeper.log` |
-| Windows | `%USERPROFILE%\.local\state\session-keeper\keeper.log` |
+| Linux | `journalctl --user -u session-healer -e` |
+| Mac | `~/Library/Logs/session-healer.log` |
+| Windows | `%USERPROFILE%\.local\state\session-healer\healer.log` |
 
 On Linux and Mac you also get a notification each time a session is reopened or continued.
 
 ## Please know this before you install
 
-- **It can continue work while you are away.** When a session is cut off in the middle of work, session-keeper sends it a message asking it to go on. That uses your Claude plan as usual. It does this at most 4 times an hour and 12 times a day per session, and never after a restart of the computer.
+- **It can continue work while you are away.** When a session is cut off in the middle of work, session-healer sends it a message asking it to go on. That uses your Claude plan as usual. It does this at most 4 times an hour and 12 times a day per session, and never after a restart of the computer.
 - **It keeps the options you started Claude with.** A session started with `--dangerously-skip-permissions` is reopened with it too.
 - The message tells Claude that it approves nothing new. If Claude was waiting for your answer, it is told to ask again.
 - If you had typed something but not sent it, the session is left alone so that your text is not lost.
 
 ## Options
 
-Make the file `.config/session-keeper/options` in your home folder, write one option per line, and run `session-keeper restart`.
+Make the file `.config/session-healer/options` in your home folder, write one option per line, and run `session-healer restart`.
 
 | Option | What it does |
 |---|---|
@@ -125,14 +125,14 @@ Updates keep your numbers.
 
 ## How it works
 
-**`session-keeper`** is a small background program. Claude Code tells it when a session starts and ends. If a session disappears without a proper goodbye, it runs `claude --resume` for it.
+**`session-healer`** is a small background program. Claude Code tells it when a session starts and ends. If a session disappears without a proper goodbye, it runs `claude --resume` for it.
 
 The memory protection depends on the system:
 
 - **Linux:** `claude-contain` runs each command Claude starts in its own box, with a shared memory limit. Normally Claude and its commands share one box, and Linux may kill everything in it at once. A few systemd settings also tell Linux to stop a heavy job before it touches your desktop, tmux or Claude.
-- **Mac and Windows:** `session-keeper` adds up the memory of everything Claude started. If that is over the limit, or the computer is almost out of memory, it stops the biggest job. It never stops Claude itself or programs that you started.
+- **Mac and Windows:** `session-healer` adds up the memory of everything Claude started. If that is over the limit, or the computer is almost out of memory, it stops the biggest job. It never stops Claude itself or programs that you started.
 
-Everything goes into your home folder, except for `--system`. On Windows there is also one entry in your list of programs that start at login. The installer makes a backup of `~/.claude/settings.json` before it adds its lines there. session-keeper sends nothing anywhere. It only opens a connection to `api.anthropic.com` to see whether you are online.
+Everything goes into your home folder, except for `--system`. On Windows there is also one entry in your list of programs that start at login. The installer makes a backup of `~/.claude/settings.json` before it adds its lines there. session-healer sends nothing anywhere. It only opens a connection to `api.anthropic.com` to see whether you are online.
 
 ## If something is wrong
 
@@ -140,7 +140,7 @@ Everything goes into your home folder, except for `--system`. On Windows there i
 |---|---|
 | A command of Claude was killed (exit code 137 or 143) | It probably hit the memory limit. Look in the log, then run fewer jobs at once, or raise the limit |
 | A session did not come back | On Linux and Mac: was it inside tmux? Then look in the log |
-| Linux: hooks of your own feel slower | Put their file names in `~/.config/session-keeper/direct-hooks`, one per line |
+| Linux: hooks of your own feel slower | Put their file names in `~/.config/session-healer/direct-hooks`, one per line |
 
 ## Remove it
 
@@ -152,6 +152,6 @@ On Windows: `powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall`
 
 ## For developers
 
-`tests/run.py` runs the real scripts against a stand-in for Claude. It takes about 10 seconds and does not touch your sessions. With `--real` it also uses the real Claude Code with a fake API, so it needs no account. session-keeper reads some of Claude Code's own files, which may change in a new version, so please [open an issue](https://github.com/iamGNU/session-keeper/issues) if an update breaks it.
+`tests/run.py` runs the real scripts against a stand-in for Claude. It takes about 10 seconds and does not touch your sessions. With `--real` it also uses the real Claude Code with a fake API, so it needs no account. session-healer reads some of Claude Code's own files, which may change in a new version, so please [open an issue](https://github.com/iamGNU/session-healer/issues) if an update breaks it.
 
 [MIT license](LICENSE). This is an independent project, not made or supported by Anthropic.

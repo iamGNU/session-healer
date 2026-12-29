@@ -6,10 +6,10 @@ cmd="$*"
 run() { exec "${BASH:-/bin/bash}" -c "$cmd"; }
 
 # Small hooks run directly: a scope would only slow them down. To add your own, put the
-# script's file name in ~/.config/session-keeper/direct-hooks, one per line.
-names='session-keeper'
-if [[ -r ~/.config/session-keeper/direct-hooks ]]; then
-  while read -r n; do [[ $n =~ ^[A-Za-z0-9._-]+$ ]] && names+="|${n//./\\.}"; done <~/.config/session-keeper/direct-hooks
+# script's file name in ~/.config/session-healer/direct-hooks, one per line.
+names='session-healer|session-keeper' # the second is its old name, which open sessions still use
+if [[ -r ~/.config/session-healer/direct-hooks ]]; then
+  while read -r n; do [[ $n =~ ^[A-Za-z0-9._-]+$ ]] && names+="|${n//./\\.}"; done <~/.config/session-healer/direct-hooks
 fi
 # only when the hook is the whole command, not when a command just mentions its name
 hook='^[^[:space:];|&]*/('$names')["'\'']?([[:space:]]+[A-Za-z-]+)*[[:space:]]*$'
