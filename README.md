@@ -1,7 +1,5 @@
 # Session Healer
 
-[![test](https://github.com/iamGNU/session-healer/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/iamGNU/session-healer/actions)
-
 **Keeps your [Claude Code](https://claude.com/claude-code) sessions alive on Linux, Mac and Windows.** If one gets killed, it opens again by itself and carries on where it stopped.
 
 Two things usually end a long session: the computer runs out of memory, or the Wi-Fi drops. session-healer handles both.
