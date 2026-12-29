@@ -67,12 +67,8 @@ MIN_FREE_MB, MAX_PSI = 1500, 20   # do not reopen into a machine that is still s
 KEEP_FLAGS = {"--dangerously-skip-permissions": 0, "--chrome": 0, "--no-chrome": 0, "--model": 1,
               "--effort": 1, "--permission-mode": 1, "--allow-dangerously-skip-permissions": 0}
 SHELLS = {"bash", "zsh", "fish", "sh"}
-<<<<<<< HEAD
-SEP = "\x1f"
-QUIET = {"creationflags": 0x08000000} if WIN else {}      # no console window for helpers
-=======
 SEP = ":"     # tmux allows no ":" in session names, and older versions rewrite control characters
->>>>>>> main
+QUIET = {"creationflags": 0x08000000} if WIN else {}      # no console window for helpers
 
 
 def sh(cmd, **kw):
