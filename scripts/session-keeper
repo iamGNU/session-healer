@@ -1,28 +1,40 @@
 #!/usr/bin/python3 -I
-"""session-keeper: reopen Claude Code sessions that were killed (RAM, desktop crash, reboot).
+"""session-keeper: reopen Claude Code sessions that were killed (memory, crash, restart).
 
-  session-keeper hook     SessionStart / SessionEnd / Stop hook: records which conversation runs in
-                         which tmux pane (~/.claude/settings.json calls this)
-  session-keeper run      the watcher (session-keeper.service)
-  session-keeper seed     record sessions that were already running
-  session-keeper status   what is being watched
-  session-keeper forget   ID|all   stop watching
+  session-keeper status         what is being watched
+  session-keeper forget ID|all  stop watching
+  session-keeper seed           also watch sessions that were already running
+  session-keeper run            the watcher; the installer starts it at login
+  session-keeper hook           SessionStart / SessionEnd / Stop hook: notes which conversation runs where
+  session-keeper settings add|remove [--dry-run]   its lines in ~/.claude/settings.json
+  session-keeper start|stop     start or stop the watcher (Windows)
 
-A session you close yourself (/exit, Ctrl-C twice, closing the pane) is not reopened.
+A session you close yourself (/exit, Ctrl-C twice, closing the pane or tab) is not reopened.
 If it was cut off in the middle of work, it is also told to continue; one that had finished
 just waits at its prompt. The same message goes to an open session whose reply was ended by a
-connection error, once the network is back. After a power cut or reboot sessions are reopened
+connection error, once the network is back. After a power cut or restart sessions are reopened
 but not told to continue. Limits: MAX_CONT / MAX_CONT_DAY below.
 
-Settings (systemctl --user edit session-keeper):
-  [Service]
-  Environment=SESSION_KEEPER_CONTINUE=off     reopen, but never send the continue message
-  Environment=SESSION_KEEPER_API=host:port    what to reach before continuing, if you use a gateway
+On Linux and macOS sessions live in tmux, on Windows in Windows Terminal or a console window.
+On Linux systemd limits the memory of Claude's commands (claude-contain). macOS and Windows have
+nothing like that, so there the watcher adds up what they use and stops the biggest one in time.
+
+Options, one per line in ~/.config/session-keeper/options (then restart the watcher):
+  CONTINUE=off      reopen, but never send the continue message
+  API=host:port     what to reach before continuing, if you use a gateway
+  MEMORY=60         macOS and Windows: percent of RAM Claude's commands may use together (70)
 """
-import fcntl, json, os, re, shlex, socket, subprocess, sys, time
+import contextlib, ctypes, functools, json, os, re, shlex, shutil, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
 
+WIN, MAC = os.name == "nt", sys.platform == "darwin"
+if WIN:
+    import msvcrt
+else:
+    import fcntl
+
 HOME = Path.home()
+CONFIG = HOME / ".config/session-keeper/options"
 STATE = Path(os.environ.get("SESSION_KEEPER_STATE", HOME / ".local/state/session-keeper"))
 TMUX = ["tmux"] + shlex.split(os.environ.get("SESSION_KEEPER_TMUX", ""))
 CLAUDE = os.environ.get("SESSION_KEEPER_CLAUDE", "claude")
@@ -31,9 +43,22 @@ GRACE = float(os.environ.get("SESSION_KEEPER_GRACE", 20))      # dead this long 
 SETTLE = float(os.environ.get("SESSION_KEEPER_SETTLE", 40))    # new tmux server: let resurrect finish
 MAX_TRIES, WINDOW = 6, 3600       # reopens per session per hour
 MAX_CONT, MAX_CONT_DAY = 4, 12    # automatic "continue" messages per session, per hour / per day
-AUTO = os.environ.get("SESSION_KEEPER_CONTINUE", "on").lower() not in ("off", "0", "no", "false")
-_host, _, _port = os.environ.get("SESSION_KEEPER_API", "api.anthropic.com").partition(":")
+
+
+def option(name, default):
+    if "SESSION_KEEPER_" + name in os.environ:
+        return os.environ["SESSION_KEEPER_" + name]
+    try:
+        found = re.findall(rf"^\s*{name}\s*=\s*(.*?)\s*$", CONFIG.read_text(encoding="utf-8-sig"), re.M)
+    except OSError:
+        found = []
+    return found[-1] if found else default
+
+
+AUTO = option("CONTINUE", "on").lower() not in ("off", "0", "no", "false")
+_host, _, _port = option("API", "api.anthropic.com").partition(":")
 API = (_host, int(_port or 443))
+MEMORY = float(option("MEMORY", "70").rstrip("% "))
 PROMPT = ("[Automatic message from session-keeper, not typed by the user] {why} Continue from where you left off. "
           "First check the real state of whatever was in progress: a command may have half finished, and background "
           "jobs may be gone. Do not redo work that is already done. This message approves nothing new: if you were "
@@ -43,11 +68,12 @@ KEEP_FLAGS = {"--dangerously-skip-permissions": 0, "--chrome": 0, "--no-chrome":
               "--effort": 1, "--permission-mode": 1, "--allow-dangerously-skip-permissions": 0}
 SHELLS = {"bash", "zsh", "fish", "sh"}
 SEP = "\x1f"
+QUIET = {"creationflags": 0x08000000} if WIN else {}      # no console window for helpers
 
 
 def sh(cmd, **kw):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15, **kw)
+        r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=15, **QUIET, **kw)
         return r.stdout.strip() if r.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -57,47 +83,265 @@ def tmux(*a):
     return sh(TMUX + list(a))
 
 
-def proc_start(pid):
-    """Start time in clock ticks since boot, or None if gone/zombie."""
-    try:
-        f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return None if f[0] in "ZX" else int(f[19])
-    except (OSError, IndexError, ValueError):
-        return None
+def rd(p):
+    return Path(p).read_text(encoding="utf-8")
 
 
-def argv(pid):
-    try:
-        return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
-    except OSError:
-        return []
+def wr(p, text):
+    """Replace a file in one step. Windows refuses while somebody is reading it, so try again."""
+    p = Path(p)
+    t = p.with_name(f"{p.name}.tmp{os.getpid()}-{threading.get_ident()}")
+    t.write_text(text, encoding="utf-8")
+    for i in range(20):
+        try:
+            return t.replace(p)
+        except PermissionError:
+            if i == 19:
+                raise
+            time.sleep(0.05)
 
 
-def boot():
-    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+@contextlib.contextmanager
+def locked(name="lock", wait=True):
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / name, "a+") as f:
+        f.seek(0)
+        if WIN:
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        try:
+            yield
+        finally:
+            if WIN:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+# What each system must offer:
+#   proc_start(pid)  something that identifies this process for good, or None if it is gone
+#   parent(pid)      parent process id, or 0
+#   argv(pid)        its command line as a list
+#   boot()           changes when the computer (Windows: the login) was restarted
+#   healthy()        is there room to open another session?
+# and for the memory guard on macOS and Windows:
+#   table()          {pid: (parent, name)} of all processes
+#   used(pid)        bytes of memory it takes
+#   ram()            bytes of RAM
+#   critical()       is the whole computer about to run out?
+
+if WIN:
+    from ctypes import wintypes as W
+    k32, ntdll = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("ntdll")
+    k32.OpenProcess.restype = k32.CreateToolhelp32Snapshot.restype = k32.CreateFileW.restype = W.HANDLE
+    BAD = W.HANDLE(-1).value
+
+    class ENTRY(ctypes.Structure):
+        _fields_ = [("size", W.DWORD), ("usage", W.DWORD), ("pid", W.DWORD), ("heap", ctypes.c_size_t), ("module", W.DWORD),
+                    ("threads", W.DWORD), ("parent", W.DWORD), ("prio", W.LONG), ("flags", W.DWORD), ("name", W.WCHAR * 260)]
+
+    class MEMORYSTATUS(ctypes.Structure):
+        _fields_ = [("size", W.DWORD), ("load", W.DWORD)] + [(n, ctypes.c_ulonglong) for n in (
+            "phys", "phys_free", "commit", "commit_free", "virt", "virt_free", "ext_free")]
+
+    class COUNTERS(ctypes.Structure):
+        _fields_ = [("size", W.DWORD), ("faults", W.DWORD)] + [(n, ctypes.c_size_t) for n in (
+            "peak_ws", "ws", "qpp", "qp", "qpnp", "qnp", "pagefile", "peak_pagefile", "private")]
+
+    @contextlib.contextmanager
+    def opened(pid, access=0x1000):          # PROCESS_QUERY_LIMITED_INFORMATION
+        h = k32.OpenProcess(access, False, int(pid))
+        try:
+            yield W.HANDLE(h) if h else None
+        finally:
+            if h:
+                k32.CloseHandle(W.HANDLE(h))
+
+    def proc_start(pid):
+        with opened(pid) as h:
+            code, t = W.DWORD(), [W.FILETIME() for _ in range(4)]
+            if not h or not k32.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259:
+                return None
+            if not k32.GetProcessTimes(h, *map(ctypes.byref, t)):
+                return None
+            return t[0].dwHighDateTime << 32 | t[0].dwLowDateTime
+
+    def argv(pid):
+        with opened(pid) as h:
+            if not h:
+                return []
+            buf, n = ctypes.create_string_buffer(70000), W.ULONG()
+            if ntdll.NtQueryInformationProcess(h, 60, buf, len(buf), ctypes.byref(n)) != 0:   # its command line
+                return []
+        size = ctypes.c_ushort.from_buffer(buf).value
+        at = ctypes.c_void_p.from_buffer(buf, ctypes.sizeof(ctypes.c_void_p)).value
+        if not size:
+            return []
+        split, count = ctypes.windll.shell32.CommandLineToArgvW, ctypes.c_int()
+        split.restype = ctypes.POINTER(W.LPWSTR)
+        return split(W.LPCWSTR(ctypes.wstring_at(at, size // 2)), ctypes.byref(count))[:count.value]
+
+    def table():
+        snap, e, out = W.HANDLE(k32.CreateToolhelp32Snapshot(2, 0)), ENTRY(size=ctypes.sizeof(ENTRY)), {}
+        ok = snap.value != BAD and k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            out[e.pid] = (e.parent, e.name.lower())
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+        if snap.value != BAD:
+            k32.CloseHandle(snap)
+        return out
+
+    def parent(pid):
+        up = table().get(pid, (0,))[0]
+        a, b = proc_start(up) if up else None, proc_start(pid)
+        return up if a and b and a <= b else 0           # a younger "parent" only took over the number
+
+    @functools.lru_cache(None)
+    def boot():
+        """Time of this login. The start of Windows itself does not change with Fast Startup."""
+        buf, n = ctypes.c_void_p(), W.DWORD()
+        if not ctypes.windll.wtsapi32.WTSQuerySessionInformationW(None, -1, 24, ctypes.byref(buf), ctypes.byref(n)):
+            return "?"
+        raw = ctypes.string_at(buf, n.value)
+        ctypes.windll.wtsapi32.WTSFreeMemory(buf)
+        return str(int.from_bytes(raw[-16:-8], "little"))    # WTSINFOW ends with LogonTime, CurrentTime
+
+    def memory():
+        m = MEMORYSTATUS(size=ctypes.sizeof(MEMORYSTATUS))
+        k32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return m
+
+    def healthy():
+        return memory().phys_free >> 20 > MIN_FREE_MB
+
+    def ram():
+        return memory().phys
+
+    def critical():
+        m = memory()
+        return m.phys_free < m.phys * 0.05 or m.commit_free < m.commit * 0.05
+
+    def used(pid):
+        with opened(pid) as h:
+            c = COUNTERS(size=ctypes.sizeof(COUNTERS))
+            return c.private if h and k32.K32GetProcessMemoryInfo(h, ctypes.byref(c), c.size) else 0
+
+    def end(pid, hard):
+        with opened(pid, 1) as h:
+            if h:
+                k32.TerminateProcess(h, 137)
+
+elif MAC:
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def bsdinfo(pid):
+        buf = ctypes.create_string_buffer(136)            # struct proc_bsdinfo
+        return buf.raw if libc.proc_pidinfo(int(pid), 3, ctypes.c_uint64(0), buf, 136) == 136 else None
+
+    def proc_start(pid):
+        b = bsdinfo(pid)
+        if not b or int.from_bytes(b[4:8], "little") == 5:    # zombie
+            return None
+        return int.from_bytes(b[120:128], "little") * 1000000 + int.from_bytes(b[128:136], "little")
+
+    def parent(pid):
+        b = bsdinfo(pid)
+        return int.from_bytes(b[16:20], "little") if b else 0
+
+    def argv(pid):
+        mib, n = (ctypes.c_int * 3)(1, 49, int(pid)), ctypes.c_size_t(1 << 20)    # KERN_PROCARGS2
+        buf = ctypes.create_string_buffer(n.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(n), None, ctypes.c_size_t(0)) != 0 or n.value < 4:
+            return []
+        count = int.from_bytes(buf.raw[:4], "little")
+        rest = buf.raw[4:n.value].split(b"\0", 1)[1].lstrip(b"\0")
+        return [a.decode(errors="replace") for a in rest.split(b"\0")[:count]]
+
+    @functools.lru_cache(None)
+    def boot():
+        return sh(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"]) or "?"
+
+    def ram():
+        return int(sh(["/usr/sbin/sysctl", "-n", "hw.memsize"]))
+
+    def critical():
+        return sh(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"]) == "4"
+
+    def healthy():
+        return not critical()
+
+    def table():
+        out = {}
+        for ln in (sh(["/bin/ps", "-axo", "pid=,ppid=,comm="]) or "").splitlines():
+            pid, up, name = ln.split(None, 2)
+            out[int(pid)] = (int(up), os.path.basename(name))
+        return out
+
+    def used(pid):
+        buf = ctypes.create_string_buffer(512)
+        # ri_phys_footprint: what Activity Monitor shows, with the compressed part
+        return int.from_bytes(buf.raw[72:80], "little") if libc.proc_pid_rusage(int(pid), 0, buf) == 0 else 0
+
+    def end(pid, hard):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL if hard else signal.SIGTERM)
+
+else:
+    def proc_start(pid):
+        """Start time in clock ticks since boot, or None if gone/zombie."""
+        try:
+            f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return None if f[0] in "ZX" else int(f[19])
+        except (OSError, IndexError, ValueError):
+            return None
+
+    def parent(pid):
+        try:
+            return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            return 0
+
+    def argv(pid):
+        try:
+            return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
+        except OSError:
+            return []
+
+    @functools.lru_cache(None)
+    def boot():
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+    def healthy():
+        mem = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1024
+        psi = float(re.search(r"some avg10=([\d.]+)", Path("/proc/pressure/memory").read_text())[1])
+        return mem > MIN_FREE_MB and psi < MAX_PSI
+
+
+def alive(e):
+    # on Linux the start time counts from the start of the computer, elsewhere it is a date
+    return proc_start(e["pid"]) == e["start"] and (WIN or MAC or e["boot"] == boot())
 
 
 def is_claude(pid):
     a = argv(pid)
     if not a:
         return False
+    name = os.path.basename(a[0].replace("\\", "/") if WIN else a[0]).lower()
+    if name in ("claude", "claude.exe") or any("/claude-code/cli" in x.replace("\\", "/") for x in a[1:3]):
+        return True
     try:
-        exe = os.readlink(f"/proc/{pid}/exe")
+        return "/claude/versions/" in os.readlink(f"/proc/{pid}/exe")
     except OSError:
-        exe = ""
-    return os.path.basename(a[0]) == "claude" or "/claude/versions/" in exe
+        return "/claude/versions/" in a[0]
 
 
 def find_claude():
     pid = os.getppid()
-    while pid > 1:
-        if is_claude(pid):
-            return pid
-        try:
-            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
-        except (OSError, IndexError, ValueError):
-            return None
-    return None
+    for _ in range(30):
+        if pid <= 1 or is_claude(pid):
+            break
+        pid = parent(pid)
+    return pid if pid > 1 else None
 
 
 def keep_flags(args):
@@ -119,19 +363,14 @@ def path_of(e):
 
 def save(e):
     STATE.mkdir(parents=True, exist_ok=True)
-    p = path_of(e)
-    t = p.with_suffix(f".tmp{os.getpid()}")
-    t.write_text(json.dumps(e, indent=1))
-    t.replace(p)
+    wr(path_of(e), json.dumps(e, indent=1))
 
 
 def update(e, **kw):
     """Merge into the file on disk: the hooks and the watcher both write it."""
-    STATE.mkdir(parents=True, exist_ok=True)
-    with open(STATE / "lock", "w") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with locked():
         try:
-            cur = json.loads(path_of(e).read_text())
+            cur = json.loads(rd(path_of(e)))
         except (OSError, ValueError):
             return
         cur.update(kw)
@@ -143,16 +382,14 @@ def history(sid, kind, add=False):
     """Times of past reopens / continues. Kept per conversation, as each reopen is a new process."""
     f, now = STATE / "history.json", time.time()
     try:
-        h = json.loads(f.read_text())
+        h = json.loads(rd(f))
     except (OSError, ValueError):
         h = {}
     h = {k: [t for t in v if now - t < 86400] for k, v in h.items()}
     k = f"{kind}:{sid}"
     if add:
         h.setdefault(k, []).append(now)
-        t = f.with_suffix(".tmp")
-        t.write_text(json.dumps({k: v for k, v in h.items() if v}))
-        t.replace(f)
+        wr(f, json.dumps({k: v for k, v in h.items() if v}))
     return h.get(k, [])
 
 
@@ -174,7 +411,7 @@ def online():
 def session_file(e):
     """Claude's own live record: status is busy, waiting (needs you) or idle."""
     try:
-        d = json.loads((HOME / f".claude/sessions/{e['pid']}.json").read_text())
+        d = json.loads(rd(HOME / f".claude/sessions/{e['pid']}.json"))
         return d if d.get("sessionId") == e["sid"] else {}
     except (OSError, ValueError):
         return {}
@@ -230,7 +467,24 @@ def draft(pane):
 
 
 def notify(e, title):
-    sh(["notify-send", "-a", "Session keeper", title, f"{(e.get('where') or ['?'])[0]} - {e['cwd']}"])
+    text = f"{(e.get('where') or ['?'])[0]} - {e['cwd']}"
+    if MAC:
+        sh(["/usr/bin/osascript", "-e", "on run a", "-e", "display notification (item 2 of a) with title (item 1 of a)", "-e", "end run", title, text])
+    elif not WIN:                # on Windows the new tab is there to see
+        sh(["notify-send", "-a", "Session keeper", title, text])
+
+
+def nudge(e, pane, text):
+    """Type a message into an open session, unless the user has unsent text there."""
+    if WIN:
+        r = subprocess.run([python(), "-I", "-X", "utf8", __file__, "console", str(e["pid"]), text], capture_output=True, **QUIET)
+        return r.returncode == 0
+    if draft(pane):
+        return False
+    tmux("send-keys", "-t", pane, "-l", text)
+    time.sleep(0.7)
+    tmux("send-keys", "-t", pane, "Enter")
+    return True
 
 
 def check_live(e, pane, mem):
@@ -247,14 +501,11 @@ def check_live(e, pane, mem):
     if not may_continue(e["sid"]) or not online():
         return                   # try again next tick
     mem[e["sid"]] = at
-    if draft(pane):
+    if not nudge(e, pane, PROMPT.format(why="A connection error ended your last reply; the network is back.")):
         say(f"{e['sid']} was cut off by the network, but its prompt is not empty: left alone")
         notify(e, "Claude was cut off - your draft is still there")
         return
     history(e["sid"], "continue", add=True)
-    tmux("send-keys", "-t", pane, "-l", PROMPT.format(why="A connection error ended your last reply; the network is back."))
-    time.sleep(0.7)
-    tmux("send-keys", "-t", pane, "Enter")
     say(f"continued {e['sid']} after a connection error")
     notify(e, "Claude continued after a connection error")
 
@@ -263,7 +514,7 @@ def load_all():
     out = []
     for p in STATE.glob("*-*.json"):
         try:
-            out.append(json.loads(p.read_text()))
+            out.append(json.loads(rd(p)))
         except (OSError, ValueError):
             pass
     return out
@@ -275,21 +526,26 @@ def drop(e):
 
 def server_id():
     pid = tmux("display-message", "-p", "#{pid}")
-    return f"{boot()}:{pid}:{proc_start(pid)}" if pid else None
+    return f"{boot()}:{pid}:{proc_start(int(pid))}" if pid else None
 
 
-def register(pid, sid, transcript, pane):
+def register(pid, sid, transcript, pane, cwd):
     args = argv(pid)
     # teammates and one-shot runs belong to whoever started them
     if any(a.partition("=")[0] in ("-p", "--print", "--agent-id", "--parent-session-id") for a in args):
         return
-    try:
-        cg = Path(f"/proc/{pid}/cgroup").read_text().strip().rsplit("/", 1)[-1]
-        cwd = os.readlink(f"/proc/{pid}/cwd")
-    except OSError:
-        return
     e = dict(pid=pid, start=proc_start(pid), boot=boot(), sid=sid, transcript=transcript, cwd=cwd,
-             flags=keep_flags(args), pane=pane, server=server_id(), unit=cg, since=time.time())
+             flags=keep_flags(args), since=time.time())
+    if WIN:
+        e.update(where=[os.path.basename(cwd) or cwd], shell=shell_of(pid))
+        return save(e)
+    e.update(pane=pane, server=server_id(), unit=None)
+    if not MAC:
+        try:
+            e["unit"] = Path(f"/proc/{pid}/cgroup").read_text().strip().rsplit("/", 1)[-1]
+            e["cwd"] = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            return
     where = tmux("display-message", "-p", "-t", pane, SEP.join(("#{session_name}", "#{window_index}", "#{pane_index}")))
     if where:
         e["where"] = where.split(SEP)
@@ -297,12 +553,14 @@ def register(pid, sid, transcript, pane):
 
 
 def hook():
-    d = json.load(sys.stdin)
+    d = json.load(sys.stdin.buffer)
     pane, pid = os.environ.get("TMUX_PANE"), find_claude()
-    if not pane or not pid or d.get("agent_id"):
+    # on Windows: only sessions in a terminal, not those of an editor or the desktop app
+    here = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "cli") == "cli" if WIN else pane
+    if not here or not pid or d.get("agent_id"):
         return
     if d.get("hook_event_name") == "SessionStart":
-        register(pid, d["session_id"], d.get("transcript_path"), pane)
+        register(pid, d["session_id"], d.get("transcript_path"), pane, d.get("cwd") or os.getcwd())
     elif d.get("hook_event_name") == "SessionEnd":
         reason = d.get("reason")
         for e in load_all():
@@ -321,14 +579,32 @@ def hook():
 def seed():
     for p in (HOME / ".claude/sessions").glob("*.json"):
         try:
-            s = json.loads(p.read_text())
-            pid, sid = int(s["pid"]), s["sessionId"]
-            env = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace")
-        except (OSError, ValueError, KeyError):
+            s = json.loads(rd(p))
+            pid, sid, cwd = int(s["pid"]), s["sessionId"], s["cwd"]
+        except (OSError, ValueError, KeyError, TypeError):
             continue
-        m = re.search(r"(?:^|\0)TMUX_PANE=(%\d+)", env)
-        if m and is_claude(pid):
-            register(pid, sid, None, m[1])
+        if not is_claude(pid) or s.get("kind", "interactive") != "interactive" or s.get("entrypoint", "cli") != "cli":
+            continue
+        pane = None
+        if not WIN:
+            pane = pane_of(pid)
+            if not pane:
+                continue
+        register(pid, sid, None, pane, cwd)
+
+
+def pane_of(pid):
+    """The tmux pane a process runs in."""
+    if not MAC:
+        try:
+            m = re.search(r"(?:^|\0)TMUX_PANE=(%\d+)", Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace"))
+        except OSError:
+            return None
+        return m and m[1]
+    shells = dict(ln.split() for ln in (tmux("list-panes", "-a", "-F", "#{pane_pid} #{pane_id}") or "").splitlines())
+    while pid > 1 and str(pid) not in shells:
+        pid = parent(pid)
+    return shells.get(str(pid))
 
 
 def oom_killed(unit, since):
@@ -338,14 +614,15 @@ def oom_killed(unit, since):
     return "oom" in log.lower()
 
 
-def healthy():
-    mem = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1024
-    psi = float(re.search(r"some avg10=([\d.]+)", Path("/proc/pressure/memory").read_text())[1])
-    return mem > MIN_FREE_MB and psi < MAX_PSI
-
-
 def say(msg):
-    print(msg, flush=True)
+    if not WIN:
+        return print(msg, flush=True)
+    f = STATE / "keeper.log"     # the watcher has no console there
+    with contextlib.suppress(OSError):
+        if f.exists() and f.stat().st_size > 1_000_000:
+            f.replace(f.with_suffix(".old.log"))
+        with open(f, "a", encoding="utf-8") as o:
+            o.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
 
 
 def panes():
@@ -376,6 +653,41 @@ def reopen(e, target, prompt):
     return target
 
 
+def bring_back(e, now, opener):
+    """Reopen a dead session if it is time to. True when this tick should end here."""
+    tries = [t for t in history(e["sid"], "reopen") if now - t < WINDOW]
+    if now - e.get("tried", 0) < 90:
+        return False           # still starting
+    if len(tries) >= MAX_TRIES:
+        say(f"giving up on {e['sid']} after {MAX_TRIES} tries; by hand: cd {e['cwd']} && claude --resume {e['sid']}")
+        drop(e)
+        return False
+    if not healthy():
+        say(f"waiting for memory before reopening {e['sid']}")
+        return True
+    go_on = e.get("unfinished") and e["boot"] == boot() and may_continue(e["sid"])
+    if go_on and not online():
+        return False           # it could not get anywhere yet
+    history(e["sid"], "reopen", add=True)
+    if go_on:
+        history(e["sid"], "continue", add=True)
+    where = opener(PROMPT.format(why="This session was killed while you were working and has been reopened.") if go_on else None)
+    update(e, tried=now, reopened_in=where)
+    say(f"reopened{' and continued' if go_on else ''} {e['sid']} in {(e.get('where') or ['?'])[0]} {where} ({e['cwd']})")
+    notify(e, "Claude session reopened" + (" and continuing" if go_on else ""))
+    return True                # one per tick, so they do not all load at once
+
+
+def gone(e, live, now):
+    """Is this session dead for long enough, and is there something to go back to?"""
+    if e["sid"] in live or not transcript_of(e) or not os.path.isdir(e["cwd"]):
+        drop(e)                # already open again, or nothing to go back to
+        return False
+    if "dead" not in e:
+        update(e, dead=now, unfinished=unfinished(e))
+    return now - e["dead"] >= GRACE
+
+
 def tick(mem):
     srv = server_id()
     if not srv:
@@ -385,21 +697,16 @@ def tick(mem):
     if mem.get("srv") != srv:
         mem["srv"], mem["srv_seen"] = srv, now
     entries, here = load_all(), panes()
-    live = {e["sid"] for e in entries if e["boot"] == boot() and proc_start(e["pid"]) == e["start"]}
+    live = {e["sid"] for e in entries if alive(e)}
     for e in sorted(entries, key=lambda e: e["since"]):
-        if e["boot"] == boot() and proc_start(e["pid"]) == e["start"]:
+        if alive(e):
             p = here.get(e["pane"])
             if p and e["server"] == srv and p["where"] != e.get("where"):
                 update(e, where=p["where"])
             if p and e["server"] == srv:
                 check_live(e, p["id"], mem)
             continue
-        if e["sid"] in live or not transcript_of(e) or not os.path.isdir(e["cwd"]):
-            drop(e)            # already open again, or nothing to go back to
-            continue
-        if "dead" not in e:
-            update(e, dead=now, unfinished=unfinished(e))
-        if now - e["dead"] < GRACE:
+        if not gone(e, live, now):
             continue
         target = None
         if e["server"] == srv:
@@ -418,46 +725,287 @@ def tick(mem):
             p = here.get(e.get("reopened_in", ""))
             busy = {x.get("reopened_in") for x in entries if x is not e}
             for q in here.values():
-                if not p and q["where"] == e.get("where") and q["path"] == e["cwd"] and q["cmd"] in SHELLS and q["id"] not in busy:
+                if not p and q["where"] == e.get("where") and same_dir(q["path"], e["cwd"]) and q["cmd"] in SHELLS and q["id"] not in busy:
                     p = q
             target = p["id"] if p and p["cmd"] in SHELLS else None
-        tries = [t for t in history(e["sid"], "reopen") if now - t < WINDOW]
-        if now - e.get("tried", 0) < 90:
-            continue           # still starting
-        if len(tries) >= MAX_TRIES:
-            say(f"giving up on {e['sid']} after {MAX_TRIES} tries; by hand: cd {e['cwd']} && claude --resume {e['sid']}")
-            drop(e)
-            continue
-        if not healthy():
-            say(f"waiting for memory before reopening {e['sid']}")
+        if bring_back(e, now, lambda prompt: reopen(e, target, prompt)):
             return
-        go_on = e.get("unfinished") and e["boot"] == boot() and may_continue(e["sid"])
-        if go_on and not online():
-            continue           # it could not get anywhere yet
-        history(e["sid"], "reopen", add=True)
-        if go_on:
-            history(e["sid"], "continue", add=True)
-        where = reopen(e, target, PROMPT.format(why="This session was killed while you were working and has been reopened.") if go_on else None)
-        update(e, tried=now, reopened_in=where)
-        say(f"reopened{' and continued' if go_on else ''} {e['sid']} in {(e.get('where') or ['?'])[0]} {e['reopened_in']} ({e['cwd']})")
-        notify(e, "Claude session reopened" + (" and continuing" if go_on else ""))
-        return                 # one per tick, so they do not all load at once
+
+
+def same_dir(a, b):
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+# --- Windows: no tmux, so sessions come back in a new tab, and messages are typed through the console
+
+TERMINAL = {"cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "sh.exe", "nu.exe", "python.exe", "py.exe", "node.exe"}
+
+
+def python(window=True):
+    """python.exe, or pythonw.exe, which never opens a window."""
+    p = Path(sys.executable)
+    q = p.with_name("python.exe" if window else "pythonw.exe") if WIN else p
+    return str(q if q.exists() else p)
+
+
+def shell_of(pid):
+    """The outermost shell around Claude. It dies with the tab, but outlives a Claude that was killed."""
+    names, found = table(), None
+    for _ in range(20):
+        pid = parent(pid)
+        if not pid or names.get(pid, (0, ""))[1] not in TERMINAL:
+            break
+        found = [pid, proc_start(pid)]
+    return found
+
+
+def tick_windows(mem):
+    now = time.time()
+    mem.setdefault("srv_seen", now)
+    entries = load_all()
+    live = {e["sid"] for e in entries if alive(e)}
+    for e in sorted(entries, key=lambda e: e["since"]):
+        if alive(e):
+            check_live(e, None, mem)
+            continue
+        if not gone(e, live, now):
+            continue
+        if e["boot"] == boot():
+            # a closed tab lets Claude say goodbye and takes the shell with it; a killed Claude does neither
+            if not e.get("tried") and (e.get("ended") or (e.get("shell") and proc_start(e["shell"][0]) != e["shell"][1])):
+                drop(e)
+                continue
+        elif now - mem["srv_seen"] < SETTLE:
+            continue
+        if bring_back(e, now, lambda prompt: open_tab(e, prompt)):
+            return
+
+
+def open_tab(e, prompt):
+    update(e, prompt=prompt)
+    cmd = [python(), "-I", "-X", "utf8", os.path.abspath(__file__), "launch", path_of(e).stem]
+    wt = shutil.which("wt")
+    if wt and option("TERMINAL", "wt") == "wt":
+        # ";" separates commands for Windows Terminal
+        tab = [wt, "-w", "0", "new-tab", "--title", e["where"][0], "-d", e["cwd"]] + cmd
+        try:
+            subprocess.Popen([tab[0]] + [a.replace(";", "\\;") for a in tab[1:]])
+            return "a new tab"
+        except OSError:
+            pass
+    subprocess.Popen(cmd, creationflags=0x10, cwd=e["cwd"])      # CREATE_NEW_CONSOLE
+    return "a new window"
+
+
+def launch(key):
+    """Runs in the new tab."""
+    e = json.loads(rd(STATE / f"{key}.json"))
+    signal.signal(signal.SIGINT, lambda *a: None)                # Ctrl-C is for Claude
+    ctypes.windll.kernel32.SetConsoleTitleW(e["where"][0])
+    claude = shutil.which(CLAUDE) or CLAUDE
+    code = subprocess.call([claude, "--resume", e["sid"]] + ([e["prompt"]] if e.get("prompt") else []) + e["flags"], cwd=e["cwd"])
+    # If it was killed again, this tab must stay until the session is open elsewhere:
+    # a tab that is gone means that the user closed it.
+    end = time.time() + 600
+    while time.time() < end and any(x["sid"] == e["sid"] and not alive(x) for x in load_all()):
+        time.sleep(1)
+    return code
+
+
+def console(pid, text, always=False, enter=True):
+    """Type text and Enter into the console of a process. Exit code 0: done, 3: not reachable, 4: prompt not empty."""
+    class KEY(ctypes.Structure):
+        _fields_ = [("type", W.WORD), ("down", W.BOOL), ("repeat", W.WORD), ("vk", W.WORD), ("scan", W.WORD), ("ch", W.WCHAR), ("ctrl", W.DWORD)]
+
+    class INFO(ctypes.Structure):
+        _fields_ = [("size", W._COORD), ("cursor", W._COORD), ("attr", W.WORD), ("win", W.SMALL_RECT), ("max", W._COORD)]
+
+    k32.FreeConsole()
+    if not k32.AttachConsole(int(pid)):
+        return 3
+    k32.SetConsoleCtrlHandler(None, True)
+    con = [W.HANDLE(k32.CreateFileW(n, W.DWORD(0xC0000000), 3, None, 3, 0, None)) for n in ("CONIN$", "CONOUT$")]
+    if BAD in (con[0].value, con[1].value):
+        return 3
+
+    def key(ch, vk=0):
+        ev = (KEY * 2)(*(KEY(type=1, down=d, repeat=1, vk=vk, ch=ch) for d in (1, 0)))
+        k32.WriteConsoleInputW(con[0], ev, 2, ctypes.byref(W.DWORD()))
+
+    def prompt():
+        """What stands behind the last prompt sign on the screen."""
+        i = INFO()
+        k32.GetConsoleScreenBufferInfo(con[1], ctypes.byref(i))
+        for y in range(i.win.Bottom, i.win.Top - 1, -1):
+            buf, n = ctypes.create_unicode_buffer(i.size.X + 1), W.DWORD()
+            k32.ReadConsoleOutputCharacterW(con[1], buf, i.size.X, W._COORD(0, y), ctypes.byref(n))
+            m = re.match(r"[\s\u2502|]*[\u276f>](.*?)[\s\u2502|]*$", buf.value)
+            if m:
+                return m[1].replace("\xa0", " ").strip()
+        return None
+
+    # Grey example text looks the same as a draft here. But it disappears as soon as something is typed.
+    key(text[0])
+    time.sleep(0.6)
+    if not always and prompt() != text[0]:
+        key("\b", 8)
+        return 4
+    for ch in text[1:]:
+        key(ch)
+        time.sleep(0.002)
+    if enter:
+        time.sleep(0.7)
+        key("\r", 13)
+    return 0
+
+
+def start_watcher():
+    flags = 0x8 | 0x200                                          # DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP
+    for extra in (0x01000000, 0):                                # leave the job of whoever started us, if allowed
+        try:
+            subprocess.Popen([python(False), "-I", "-X", "utf8", os.path.abspath(__file__), "run"], creationflags=flags | extra,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=HOME)
+            return
+        except OSError:
+            continue
+
+
+def stop_watcher():
+    with contextlib.suppress(OSError, ValueError):
+        pid, start = json.loads(rd(STATE / "watcher.pid"))
+        if proc_start(pid) == start:
+            end(pid, True)
+
+
+# --- macOS and Windows: keep Claude's commands from taking all the memory
+
+NOT_A_JOB = {"tmux", "windowsterminal.exe", "openconsole.exe", "conhost.exe", "explorer.exe"}
+
+
+def guard():
+    """Every two seconds: add up the memory of everything Claude started, and stop the biggest job if it is too much."""
+    limit, member, bad = ram() * MEMORY / 100, {}, 0             # member: pid -> (start, first process of the job)
+    while True:
+        time.sleep(min(2, TICK))
+        try:
+            claudes = {e["pid"] for e in load_all() if alive(e)}
+            if not claudes:
+                member.clear()
+                continue
+            procs, keep = table(), claudes | {os.getpid()}
+            # a process stays with its job when the one that started it has ended
+            member = {p: m for p, m in member.items() if p in procs and proc_start(p) == m[0]}
+            more = True
+            while more:
+                more = False
+                for p, (up, name) in procs.items():
+                    if p in member or p in keep or name in NOT_A_JOB or not (up in claudes or up in member):
+                        continue
+                    start = proc_start(p)
+                    if start:
+                        member[p], more = (start, p if up in claudes else member[up][1]), True
+            jobs = {}
+            for p, (_, root) in member.items():
+                jobs.setdefault(root, {})[p] = used(p)
+            if not jobs:
+                bad = 0
+                continue
+            size, root = max((sum(j.values()), r) for r, j in jobs.items())
+            much = sum(sum(j.values()) for j in jobs.values()) > limit
+            bad = bad + 1 if much or (size > ram() * 0.1 and critical()) else 0
+            if bad < 2:
+                continue
+            bad, pids = 0, sorted(jobs[root], key=lambda p: p != root)     # the shell first, or it runs its next command
+            what = " ".join(argv(root))[-200:] or procs.get(root, (0, "?"))[1]
+            for hard in (False, True):
+                for p in pids:
+                    if proc_start(p) == member[p][0]:
+                        end(p, hard)
+                for _ in range(20):
+                    if WIN or not any(proc_start(p) == member[p][0] for p in pids):
+                        break
+                    time.sleep(0.2)
+            say(f"stopped a job that took {size / 2**30:.1f} GB ({'over the limit' if much else 'computer was out of memory'}): {what}")
+            notify(dict(cwd=f"{size / 2**30:.1f} GB", where=["A command used too much memory"]), "Claude's command was stopped")
+        except Exception as x:
+            say(f"memory guard: {x!r}")
 
 
 def run():
-    mem = {}
-    say("watching")
-    while True:
-        try:
-            tick(mem)
-        except Exception as x:   # keep watching whatever happens
-            say(f"error: {x!r}")
-        time.sleep(TICK)
+    try:
+        with locked("running", wait=False):
+            wr(STATE / "watcher.pid", json.dumps([os.getpid(), proc_start(os.getpid())]))
+            mem = {}
+            say("watching")
+            if WIN or MAC:
+                threading.Thread(target=guard, daemon=True).start()
+            while True:
+                try:
+                    (tick_windows if WIN else tick)(mem)
+                except Exception as x:   # keep watching whatever happens
+                    say(f"error: {x!r}")
+                time.sleep(TICK)
+    except OSError:
+        sys.exit("session-keeper is already running")
+
+
+def settings(what, dry):
+    """Add or remove our lines in Claude Code's settings.json."""
+    path = Path(os.path.realpath(HOME / ".claude/settings.json"))
+    text = rd(path) if path.exists() else ""
+    try:
+        d = json.loads(text.lstrip("\ufeff") or "{}")
+    except ValueError as x:
+        sys.exit(f"Stopped: {path} is not valid JSON ({x}). Nothing in it was changed.")
+    if WIN:
+        hook = dict(command=python(), args=["-I", "-X", "utf8", os.path.abspath(__file__), "hook"])
+    else:
+        hook = dict(command="$HOME/.local/bin/session-keeper hook")
+    ours = lambda h: "session-keeper" in " ".join([h.get("command", "")] + h.get("args", [])) and (h.get("command", "") + " ".join(h.get("args", []))).endswith("hook")
+    prefix = None if WIN or MAC else str(HOME / ".local/bin/claude-contain")
+    before = json.dumps(d)
+    env, hooks = d.setdefault("env", {}), d.setdefault("hooks", {})
+    if what == "add":
+        if prefix and env.setdefault("CLAUDE_CODE_SHELL_PREFIX", prefix) != prefix:
+            print(f"  ! CLAUDE_CODE_SHELL_PREFIX is already {env['CLAUDE_CODE_SHELL_PREFIX']!r}. Left alone, so commands get NO memory limit.")
+        env.setdefault("CLAUDE_CODE_MAX_RETRIES", "15")
+    elif prefix is None or env.get("CLAUDE_CODE_SHELL_PREFIX") == prefix:
+        env.pop("CLAUDE_CODE_SHELL_PREFIX", None) if prefix else None
+        if env.get("CLAUDE_CODE_MAX_RETRIES") == "15":
+            del env["CLAUDE_CODE_MAX_RETRIES"]
+    want = dict(type="command", **hook, timeout=10 if WIN else 5)
+    for ev in ("SessionStart", "SessionEnd", "Stop"):
+        groups = hooks.get(ev, [])
+        if what == "add" and any(h == want for g in groups for h in g.get("hooks", [])):
+            continue
+        for g in groups:
+            g["hooks"] = [h for h in g.get("hooks", []) if not ours(h)]
+        groups = [g for g in groups if g["hooks"]] + ([{"hooks": [want]}] if what == "add" else [])
+        hooks[ev] = groups
+        if not groups:
+            del hooks[ev]
+    for k in ("env", "hooks"):
+        if not d[k]:
+            del d[k]
+    if json.dumps(d) == before:
+        return print("  settings.json: nothing to change")
+    if dry:
+        return print(f"  would edit: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if text:
+        b = path.with_name(f"{path.name}.bak-session-keeper-{time.strftime('%Y%m%d-%H%M%S')}")
+        shutil.copy2(path, b)
+        print(f"  backup: {b}")
+    mode = path.stat().st_mode if text else None
+    wr(path, json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+    if mode:
+        path.chmod(mode)
+    print(f"  {path}")
 
 
 def status():
     for e in sorted(load_all(), key=lambda e: e["since"]):
-        ok = e["boot"] == boot() and proc_start(e["pid"]) == e["start"]
+        ok = alive(e)
         print(f"{'running' if ok else 'dead   '}  {'.'.join(e.get('where') or ['?']):18} {e['sid']}  {e['cwd']}  {' '.join(e['flags'])}")
 
 
@@ -472,6 +1020,14 @@ def main():
         for e in load_all():
             if sys.argv[2] in ("all", e["sid"]):
                 drop(e)
+    elif what == "settings" and len(sys.argv) > 2 and sys.argv[2] in ("add", "remove"):
+        settings(sys.argv[2], "--dry-run" in sys.argv)
+    elif WIN and what == "launch":
+        sys.exit(launch(sys.argv[2]))
+    elif WIN and what == "console":
+        sys.exit(console(sys.argv[2], sys.argv[3], "always" in sys.argv[4:], "noenter" not in sys.argv[4:]))
+    elif WIN and what in ("start", "stop"):
+        {"start": start_watcher, "stop": stop_watcher}[what]()
     elif what in ("run", "seed", "status"):
         {"run": run, "seed": seed, "status": status}[what]()
     else:

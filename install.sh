@@ -1,9 +1,10 @@
 #!/bin/bash
-# session-keeper installer. Run it as your normal user, not with sudo.
+# session-keeper installer for Linux and macOS. Run it as your normal user, not with sudo.
+# On Windows use install.ps1.
 #
 #   ./install.sh                 install, or update an existing install
-#   ./install.sh --cleanup       also clean caches and temporary files once a week
-#   ./install.sh --system        also change system settings (uses sudo): compressed swap,
+#   ./install.sh --cleanup       Linux: also clean caches and temporary files once a week
+#   ./install.sh --system        Linux: also change system settings (uses sudo): compressed swap,
 #                                Wi-Fi stays awake, closing the lid while charging does not suspend
 #   ./install.sh --uninstall     remove everything this script installed
 #   ./install.sh --dry-run ...   only show what would happen
@@ -12,6 +13,8 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 bin=$HOME/.local/bin units=$HOME/.config/systemd/user skill=$HOME/.claude/skills/session-keeper
 settings=$HOME/.claude/settings.json
+agent=com.github.iamgnu.session-keeper plist=$HOME/Library/LaunchAgents/com.github.iamgnu.session-keeper.plist
+mac=''; [[ $(uname) != Darwin ]] || mac=1
 dry='' cleanup='' system='' uninstall=''
 
 for a in "$@"; do
@@ -20,7 +23,7 @@ for a in "$@"; do
     --system) system=1 ;;
     --uninstall) uninstall=1 ;;
     --dry-run) dry=1 ;;
-    -h | --help) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit ;;
+    -h | --help) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit ;;
     *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -36,65 +39,8 @@ put() { # put MODE SOURCE TARGET
   say "  $3"
 }
 
-# Add (or remove) our two settings and three hooks in Claude Code's settings.json.
-edit_settings() {
-  python3 -I - "$1" "$settings" "$bin" "$dry" <<'PY'
-import json, os, shutil, sys, time
-what, path, bin_, dry = sys.argv[1:]
-path = os.path.realpath(path)
-prefix, hook = bin_ + "/claude-contain", "$HOME/.local/bin/session-keeper hook"
-try:
-    text = open(path).read()
-except FileNotFoundError:
-    text = ""
-try:
-    d = json.loads(text or "{}")
-except ValueError as e:
-    sys.exit(f"Stopped: {path} is not valid JSON ({e}). Nothing in it was changed.")
-before = json.dumps(d)
-env, hooks = d.setdefault("env", {}), d.setdefault("hooks", {})
-if what == "add":
-    old = env.setdefault("CLAUDE_CODE_SHELL_PREFIX", prefix)
-    if old != prefix:
-        print(f"  ! CLAUDE_CODE_SHELL_PREFIX is already {old!r}. Left alone, so commands get NO memory limit.")
-    env.setdefault("CLAUDE_CODE_MAX_RETRIES", "15")
-for ev in ("SessionStart", "SessionEnd", "Stop"):
-    groups = hooks.setdefault(ev, [])
-    if what == "add":
-        if not any(h.get("command") == hook for g in groups for h in g.get("hooks", [])):
-            groups.append({"hooks": [{"type": "command", "command": hook, "timeout": 5}]})
-    else:
-        for g in groups:
-            g["hooks"] = [h for h in g.get("hooks", []) if h.get("command") != hook]
-        hooks[ev] = [g for g in groups if g["hooks"]]
-        if not hooks[ev]:
-            del hooks[ev]
-if what == "remove":
-    if env.get("CLAUDE_CODE_SHELL_PREFIX") == prefix:
-        del env["CLAUDE_CODE_SHELL_PREFIX"]
-        if env.get("CLAUDE_CODE_MAX_RETRIES") == "15":
-            del env["CLAUDE_CODE_MAX_RETRIES"]
-for k in ("env", "hooks"):
-    if not d[k]:
-        del d[k]
-if json.dumps(d) == before:
-    print("  settings.json: nothing to change")
-elif dry:
-    print(f"  would edit: {path}")
-else:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    if text:
-        b = f"{path}.bak-session-keeper-{time.strftime('%Y%m%d-%H%M%S')}"
-        shutil.copy2(path, b)
-        print(f"  backup: {b}")
-    with open(path + ".new", "w") as f:
-        f.write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
-    if text:
-        shutil.copymode(path, path + ".new")
-    os.replace(path + ".new", path)
-    print(f"  {path}")
-PY
-}
+# The keeper itself edits Claude Code's settings.json, so that this works the same everywhere.
+edit_settings() { "$python" -I "$here/scripts/session-keeper" settings "$1" ${dry:+--dry-run}; }
 
 # Any reload of the user manager, also the one that enable and disable do, makes systemd-oomd
 # forget the login session until the system manager is reloaded too. So this comes last.
@@ -106,6 +52,53 @@ oomd_refresh() {
 }
 
 [[ $EUID -ne 0 ]] || die "run this as your normal user, not as root."
+python=$(command -v python3) || die "'python3' is not installed."
+[[ ! $mac || ! $cleanup$system ]] || die "--cleanup and --system are only for Linux."
+if [[ $mac ]]; then
+  # Without Apple's command line tools, /usr/bin/python3 only offers to install them.
+  "$python" -c '' 2>/dev/null || die "python3 does not run. Install it with: xcode-select --install"
+fi
+
+if [[ $mac && $uninstall ]]; then
+  say "Removing session-keeper"
+  edit_settings remove
+  do_ launchctl bootout "gui/$UID/$agent" 2>/dev/null || true
+  do_ rm -f "$plist" "$bin/session-keeper"
+  do_ rm -rf "$skill" "$HOME/.local/state/session-keeper"
+  say "Done."
+  exit
+fi
+
+if [[ $mac ]]; then
+  for c in tmux claude; do command -v "$c" >/dev/null || die "'$c' is not installed.$([[ $c != tmux ]] || echo ' Install it with: brew install tmux')"; done
+  say "Installing session-keeper"
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  # with the python3 that was found here, as macOS has no fixed place for it
+  { echo "#!$python -I"; tail -n +2 "$here/scripts/session-keeper"; } >"$tmp/session-keeper"
+  put 755 "$tmp/session-keeper" "$bin/session-keeper"
+  [[ $here == */.claude/plugins/* ]] || put 644 "$here/skills/session-keeper/SKILL.md" "$skill/SKILL.md"
+  log=$HOME/Library/Logs/session-keeper.log
+  path=$(dirname "$(command -v tmux)"):$(dirname "$(command -v claude)"):/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+  "$python" -I - "$agent" "$bin/session-keeper" "$path" "$log" >"$tmp/plist" <<'PY'
+import plistlib, sys
+label, keeper, path, log = sys.argv[1:]
+sys.stdout.write(plistlib.dumps(dict(
+    Label=label, ProgramArguments=[keeper, "run"], RunAtLoad=True, KeepAlive=True, ThrottleInterval=10, ProcessType="Background",
+    EnvironmentVariables=dict(PATH=path, LANG="en_US.UTF-8"), StandardOutPath=log, StandardErrorPath=log)).decode())
+PY
+  put 644 "$tmp/plist" "$plist"
+  edit_settings add
+  do_ launchctl bootout "gui/$UID/$agent" 2>/dev/null || true
+  # right after a bootout the old one may still be on its way out
+  for i in 1 2 3 4 5; do do_ launchctl bootstrap "gui/$UID" "$plist" && break; [[ $i != 5 ]] || die "macOS did not start the watcher."; sleep 1; done
+  do_ "$bin/session-keeper" seed
+  [[ ! $dry ]] || { say "Dry run: nothing was changed."; exit; }
+  say
+  say "Done. See what is being watched:  session-keeper status"
+  [[ :$PATH: == *":$bin:"* ]] || say "($bin is not in your PATH; use $bin/session-keeper)"
+  exit
+fi
 
 if [[ $uninstall ]]; then
   say "Removing session-keeper"
@@ -132,7 +125,7 @@ if [[ $uninstall ]]; then
 fi
 
 # --- checks
-[[ $(uname) == Linux ]] || die "this needs Linux with systemd."
+[[ $(uname) == Linux ]] || die "this script is for Linux and macOS. On Windows use install.ps1."
 for c in systemctl systemd-run tmux python3 claude; do command -v "$c" >/dev/null || die "'$c' is not installed."; done
 v=$(systemctl --version | awk 'NR==1{print int($2)}')
 ((v >= 254)) || die "systemd 254 or newer is needed (Ubuntu 24.04, Fedora 39, Debian 13 or later). You have $v."
