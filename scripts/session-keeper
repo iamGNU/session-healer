@@ -84,7 +84,13 @@ def tmux(*a):
 
 
 def rd(p):
-    return Path(p).read_text(encoding="utf-8")
+    for i in range(20):
+        try:
+            return Path(p).read_text(encoding="utf-8")
+        except PermissionError:          # Windows, while somebody is replacing it
+            if not WIN or i == 19:
+                raise
+            time.sleep(0.05)
 
 
 def wr(p, text):
@@ -1043,7 +1049,11 @@ def main():
     elif what == "settings" and len(sys.argv) > 2 and sys.argv[2] in ("add", "remove"):
         settings(sys.argv[2], "--dry-run" in sys.argv)
     elif WIN and what == "launch":
-        sys.exit(launch(sys.argv[2]))
+        try:
+            sys.exit(launch(sys.argv[2]))
+        except Exception as x:
+            say(f"could not open {sys.argv[2]} in the new window: {x!r}")
+            raise
     elif WIN and what == "console":
         sys.exit(console(sys.argv[2], sys.argv[3], "always" in sys.argv[4:], "noenter" not in sys.argv[4:]))
     elif WIN and what == "screen":

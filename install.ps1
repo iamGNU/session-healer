@@ -66,6 +66,7 @@ if ($DryRun) { Keeper (Join-Path $here 'scripts\session-keeper') settings add --
 Step 'start the watcher at login' {
     $pythonw = Join-Path (Split-Path $python) 'pythonw.exe'
     if (-not (Test-Path $pythonw)) { $pythonw = $python }
+    if (-not (Test-Path $run)) { New-Item $run | Out-Null }      # missing in a new user account
     Set-ItemProperty $run 'session-keeper' "`"$pythonw`" -I -X utf8 `"$keeper`" run"
 }
 Step 'start the watcher now' { Keeper $keeper start }

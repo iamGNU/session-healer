@@ -68,6 +68,7 @@ def start(home, folders):
     """Start the API and set up a home folder in which Claude Code uses it and asks no first-run questions."""
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Api)
     srv.daemon_threads, srv.seen = True, []
+    srv.handle_error = lambda *a: None                       # a Claude that was killed does not hang up politely
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     trust = {}
     for f in folders:
